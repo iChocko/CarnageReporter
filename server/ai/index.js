@@ -284,7 +284,8 @@ function createAiBot(whatsapp, ctx, deps = {}) {
         }
 
         const limitFactor = isAdmin ? ADMIN_LIMIT_FACTOR : 1;
-        const c = guard.check(userKey, { limitFactor });
+        // El admin no se queda sin bot por lo que gastó el grupo en el día.
+        const c = guard.check(userKey, { limitFactor, skipDaily: isAdmin });
         if (!c.ok) {
             if (c.notify) {
                 const text = c.reason === 'user_limit' ? TEXTS.userLimit(limitConfig(config).AI_USER_LIMIT * limitFactor, c.retryMin)

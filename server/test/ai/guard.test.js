@@ -543,3 +543,16 @@ test('PIN — la clave de persona distingue mayúsculas: "ElShine" y "elshine" t
     assert.strictEqual(guard.check('ElShine').reason, 'user_limit');
     assert.deepStrictEqual(guard.check('elshine'), { ok: true });
 });
+
+test('skipDaily (admin): se salta el tope diario y el del grupo, pero no el mensual ni su cupo', () => {
+    const { guard } = mk({ config: { AI_BUDGET_USD_DAY: 1, AI_BUDGET_USD_MONTH: 2, AI_GROUP_DAILY: 1, AI_USER_LIMIT: 2 } });
+    guard.begin('a'); guard.addUsage({ usd: 0.99 }); guard.end();
+    assert.strictEqual(guard.check('b').reason, 'budget_day');
+    assert.deepStrictEqual(guard.check('admin', { skipDaily: true }), { ok: true });
+    guard.begin('admin'); guard.addUsage({ usd: 0.5 }); guard.end();
+    guard.begin('admin'); guard.addUsage({ usd: 0.1 }); guard.end();
+    assert.strictEqual(guard.check('admin', { skipDaily: true, limitFactor: 2 }).ok, true);
+    assert.strictEqual(guard.check('admin', { skipDaily: true }).reason, 'user_limit');
+    guard.begin('admin'); guard.addUsage({ usd: 0.4 }); guard.end();
+    assert.strictEqual(guard.check('admin', { skipDaily: true, limitFactor: 5 }).reason, 'budget_month');
+});

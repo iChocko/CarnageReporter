@@ -398,3 +398,14 @@ test('modo on: un admin tiene el doble de preguntas por ventana; el resto, el l�
     for (let i = 0; i < 7; i++) await ask(mention(q), { sender: { pn: '5215588888888' } });
     assert.strictEqual(client.calls, 15);
 });
+
+test('tope diario agotado: el resto se queda sin respuesta, el admin sí recibe', async () => {
+    const { port, client, ask, bot } = await setup({ config: { AI_BUDGET_USD_DAY: 0.01 } });
+    await ask(mention(q), { sender: { pn: '5215588888888' } });
+    assert.strictEqual(client.calls, 0);
+    assert.strictEqual(port.sent.length, 1); // el aviso de una vez al día
+    await ask(mention(q), { sender: { pn: ADMIN_PN } });
+    assert.strictEqual(client.calls, 1);
+    assert.ok(port.sent.at(-1).text.startsWith('🤖 '));
+    assert.ok(bot);
+});

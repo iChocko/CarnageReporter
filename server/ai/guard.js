@@ -100,7 +100,7 @@ function createGuard({ outputDir, config, now = Date.now }) {
      * @param {string} userKey - identidad estable (gamertag vinculado, o pn/lid)
      * @returns {{ok: true} | {ok: false, reason: string, notify: boolean, retryMin?: number}}
      */
-    function check(userKey, { limitFactor = 1 } = {}) {
+    function check(userKey, { limitFactor = 1, skipDaily = false } = {}) {
         prune();
         if (!state.enabled) return { ok: false, reason: 'disabled', notify: false };
 
@@ -111,10 +111,12 @@ function createGuard({ outputDir, config, now = Date.now }) {
         if (monthUsd() + reserved + RESERVE_USD > budgetMonth) {
             return { ok: false, reason: 'budget_month', notify: shouldNotify(`budget:${dayKey(t)}`, 24 * HOUR_MS) };
         }
-        if (day.usd + reserved + RESERVE_USD > budgetDay) {
+        // skipDaily (el admin): se salta el tope diario de dinero y de preguntas
+        // del grupo, pero NO el mensual ni su propio cupo por persona.
+        if (!skipDaily && day.usd + reserved + RESERVE_USD > budgetDay) {
             return { ok: false, reason: 'budget_day', notify: shouldNotify(`budget:${dayKey(t)}`, 24 * HOUR_MS) };
         }
-        if (day.questions >= groupDaily) {
+        if (!skipDaily && day.questions >= groupDaily) {
             return { ok: false, reason: 'group_limit', notify: shouldNotify(`group:${dayKey(t)}`, 24 * HOUR_MS) };
         }
         const mine = state.users[h] || [];
