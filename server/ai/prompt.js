@@ -7,7 +7,8 @@
  *
  * La guía de estilo del grupo vive FUERA del repo, en
  * OUTPUT_DIR/ai/estilo.md (volumen persistente, editable a mano); si no
- * existe se usa estilo.default.md, genérico. Aquí nunca hay secretos.
+ * existe se usa estilo.default.md, genérico. Igual los chistes locales del
+ * grupo: OUTPUT_DIR/ai/grupo.md (opcional). Aquí nunca hay secretos.
  */
 
 'use strict';
@@ -44,26 +45,43 @@ HERRAMIENTAS (todo es del 4v4; customs y matchmaking juntos salvo que pidan uno)
 - Si la herramienta trajo 0 partidas, esa persona NO JUGÓ en ese periodo: dilo así, nunca culpes a "la consulta" ni al sistema. Si trajo partidas, contesta con ellas. Si trae "error", dilo en tu estilo sin inventar.
 - Di a la gente por su apodo de "apodos" si viene ("el Shine"); si no, por su gamertag. "random" = alguien de fuera del grupo.`;
 
-let cache = { file: null, mtimeMs: 0, text: '' };
+const MAX_LORE_CHARS = 3500;
+const cache = new Map();
 
-function readStyle(outputDir) {
-    const custom = outputDir ? path.join(outputDir, 'ai', 'estilo.md') : null;
-    const file = (custom && fs.existsSync(custom)) ? custom : DEFAULT_STYLE_FILE;
+/** Lee un archivo de texto con caché por mtime; '' si no existe o falla. */
+function readCached(file, maxChars) {
     try {
         const { mtimeMs } = fs.statSync(file);
-        if (cache.file !== file || cache.mtimeMs !== mtimeMs) {
-            cache = { file, mtimeMs, text: fs.readFileSync(file, 'utf8').trim().slice(0, MAX_STYLE_CHARS) };
-        }
-        return cache.text;
+        const hit = cache.get(file);
+        if (hit && hit.mtimeMs === mtimeMs) return hit.text;
+        const text = fs.readFileSync(file, 'utf8').trim().slice(0, maxChars);
+        cache.set(file, { mtimeMs, text });
+        return text;
     } catch {
         return '';
     }
 }
 
-/** Prompt de sistema completo (reglas + estilo). */
+function readStyle(outputDir) {
+    const custom = outputDir ? path.join(outputDir, 'ai', 'estilo.md') : null;
+    const file = (custom && fs.existsSync(custom)) ? custom : DEFAULT_STYLE_FILE;
+    return readCached(file, MAX_STYLE_CHARS);
+}
+
+/** Chistes y fama locales del grupo (OUTPUT_DIR/ai/grupo.md, opcional, fuera del repo). */
+function readLore(outputDir) {
+    return outputDir ? readCached(path.join(outputDir, 'ai', 'grupo.md'), MAX_LORE_CHARS) : '';
+}
+
+const LORE_HEADER = 'COSAS DEL GRUPO (chistes internos y fama de cada quien AL JUGAR; son contexto, no stats). Úsalas como las usaría un compa: máximo UNA por respuesta y solo si viene al caso de la persona o de la pregunta; la mayoría de las respuestas no llevan ninguna. No las expliques, no las mezcles con cifras inventadas y no inventes chistes internos que no estén aquí.';
+
+/** Prompt de sistema completo (reglas + estilo + cosas del grupo). */
 function buildInstructions(outputDir) {
     const style = readStyle(outputDir);
-    return style ? `${RULES}\n\nESTILO DEL GRUPO:\n${style}` : RULES;
+    const lore = readLore(outputDir);
+    let out = style ? `${RULES}\n\nESTILO DEL GRUPO:\n${style}` : RULES;
+    if (lore) out += `\n\n${LORE_HEADER}\n${lore}`;
+    return out;
 }
 
 /**

@@ -364,6 +364,17 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
         // Alguien de fuera del grupo nombrado EXACTO: se contesta, marcado,
         // para que el modelo aclare que no es del grupo. Nunca aproximado.
         if (idx.lookupAll.has(full)) return { tag: idx.lookupAll.get(full), conocido: false };
+        // Sin espacios ni signos: "jks" / "jkssss" -> "Jk sssss", "elt aao" -> "eL T AA O".
+        // Igual exacto primero; si no, prefijo de 3+ que case con UN solo conocido.
+        const compact = v => lower(v).replace(/[^a-z0-9]/g, '');
+        const ck = compact(key);
+        if (ck.length >= 3) {
+            const tags = [...new Set(idx.lookup.values())];
+            const same = tags.filter(t => compact(t) === ck);
+            if (same.length === 1) return { tag: same[0] };
+            const pre = tags.filter(t => compact(t).startsWith(ck));
+            if (pre.length === 1) return { tag: pre[0], aprox: true };
+        }
         // Coincidencia aproximada (solo contra conocidos) con 3+ caracteres:
         // con 1-2 la regla de subcadena de matchGamertag casaría con cualquiera.
         if (key.length >= 3) {

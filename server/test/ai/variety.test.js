@@ -59,3 +59,18 @@ test('answerer: la respuesta anterior viaja en la siguiente pregunta', async () 
     assert.ok(!seen[0].includes('ANTERIORES'));
     assert.ok(seen[1].includes('· respuesta 1'));
 });
+
+test('buildInstructions: agrega grupo.md solo si existe', () => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const { buildInstructions } = require('../../ai/prompt');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lore-'));
+    assert.ok(!buildInstructions(dir).includes('COSAS DEL GRUPO'));
+    fs.mkdirSync(path.join(dir, 'ai'));
+    fs.writeFileSync(path.join(dir, 'ai', 'grupo.md'), `- el zeus: host\n${'x'.repeat(9000)}`);
+    const out = buildInstructions(dir);
+    assert.ok(out.includes('COSAS DEL GRUPO') && out.includes('- el zeus: host'));
+    assert.ok(out.length < 14000);
+    fs.rmSync(dir, { recursive: true, force: true });
+});
