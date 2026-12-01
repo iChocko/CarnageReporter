@@ -390,3 +390,12 @@ test('"!ia estado" a secas sí es la orden de admin y no llama al modelo', async
     assert.match(reply, /^🤖 IA prendida/);
     assert.strictEqual(client.calls, 0);
 });
+
+test('modo on: un admin tiene el doble de preguntas por ventana; el resto, el límite normal', async () => {
+    const { port, client, ask } = await setup({ config: { AI_GROUP_DAILY: 100, AI_BUDGET_USD_DAY: 50 } });
+    for (let i = 0; i < 12; i++) await ask(mention(q), { sender: { pn: ADMIN_PN } });
+    assert.strictEqual(client.calls, 10);
+    assert.strictEqual(port.sent.filter(s => /10 preguntas/.test(s.text)).length, 1);
+    for (let i = 0; i < 7; i++) await ask(mention(q), { sender: { pn: '5215588888888' } });
+    assert.strictEqual(client.calls, 15);
+});

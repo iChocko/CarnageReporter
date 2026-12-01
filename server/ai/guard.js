@@ -100,7 +100,7 @@ function createGuard({ outputDir, config, now = Date.now }) {
      * @param {string} userKey - identidad estable (gamertag vinculado, o pn/lid)
      * @returns {{ok: true} | {ok: false, reason: string, notify: boolean, retryMin?: number}}
      */
-    function check(userKey) {
+    function check(userKey, { limitFactor = 1 } = {}) {
         prune();
         if (!state.enabled) return { ok: false, reason: 'disabled', notify: false };
 
@@ -118,7 +118,8 @@ function createGuard({ outputDir, config, now = Date.now }) {
             return { ok: false, reason: 'group_limit', notify: shouldNotify(`group:${dayKey(t)}`, 24 * HOUR_MS) };
         }
         const mine = state.users[h] || [];
-        if (mine.length >= userLimit) {
+        // limitFactor: los admins tienen un cupo mayor (el doble por default).
+        if (mine.length >= userLimit * limitFactor) {
             const retryMin = Math.max(1, Math.ceil((mine[0] + windowMs - t) / 60000));
             return { ok: false, reason: 'user_limit', notify: shouldNotify(`user:${h}`, windowMs), retryMin };
         }

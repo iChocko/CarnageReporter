@@ -43,6 +43,7 @@ const CANNED_EVERY_MS = 10 * 60 * 1000;
 const ERROR_REPLY_EVERY_MS = 5 * 60 * 1000;
 const RESOLVE_OWN_IDS_EVERY_MS = 10 * 60 * 1000;
 const BUDGET_ALERT_COOLDOWN_MS = 31 * 24 * 60 * 60 * 1000;
+const ADMIN_LIMIT_FACTOR = 2;         // los admins pueden preguntar el doble por ventana
 const MIN_DELAY_MS = 1500;
 const MAX_DELAY_MS = 4000;
 
@@ -266,7 +267,9 @@ function createAiBot(whatsapp, ctx, deps = {}) {
         const userKey = senderTag ? `gt:${senderTag.toLowerCase()}`
             : identity.pn ? `pn:${identity.pn}` : `lid:${identity.lid}`;
 
-        if (mode === 'admin' && !(await isAdminSender(ctx, toLegacyJid(identity), { fromMe: m.fromMe }, m.format))) {
+        // Admin: en modo 'admin' es requisito; en 'on' le da un cupo mayor.
+        const isAdmin = await isAdminSender(ctx, toLegacyJid(identity), { fromMe: m.fromMe }, m.format);
+        if (mode === 'admin' && !isAdmin) {
             return outcome('not_admin', { via });
         }
 
@@ -280,10 +283,11 @@ function createAiBot(whatsapp, ctx, deps = {}) {
             return outcome(canned, { via });
         }
 
-        const c = guard.check(userKey);
+        const limitFactor = isAdmin ? ADMIN_LIMIT_FACTOR : 1;
+        const c = guard.check(userKey, { limitFactor });
         if (!c.ok) {
             if (c.notify) {
-                const text = c.reason === 'user_limit' ? TEXTS.userLimit(limitConfig(config).AI_USER_LIMIT, c.retryMin)
+                const text = c.reason === 'user_limit' ? TEXTS.userLimit(limitConfig(config).AI_USER_LIMIT * limitFactor, c.retryMin)
                     : c.reason === 'group_limit' ? TEXTS.groupLimit()
                         : c.reason === 'budget_day' ? TEXTS.budgetDay()
                             : c.reason === 'budget_month' ? TEXTS.budgetMonth()
