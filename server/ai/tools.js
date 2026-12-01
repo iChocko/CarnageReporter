@@ -59,6 +59,29 @@ const SIM_MEJOR_DE = [1, 3, 5, 7, 9];
 const lower = s => String(s || '').toLowerCase();
 /** Clave de comparación de gamertags: sin mayúsculas ni espacios dobles (como roster.js). */
 const tagKey = s => String(s == null ? '' : s).trim().replace(/\s+/g, ' ').toLowerCase();
+
+/**
+ * Renombra cuentas alternas a la principal SIN mutar el cache: solo copia las
+ * partidas (y jugadores) que cambian. Si en una misma partida salen dos
+ * cuentas que terminarían con el mismo nombre, esa partida se deja tal cual
+ * (no puede ser la misma persona dos veces).
+ * @param {object[]} games
+ * @param {Map<string, string>} alias - tagKey(alterna) -> principal
+ */
+function mergeAccounts(games, alias) {
+    if (!alias || !alias.size) return games;
+    return games.map(g => {
+        const players = g.players || [];
+        if (!players.some(p => alias.has(tagKey(p.gamertag)))) return g;
+        const renamed = players.map(p => {
+            const main = alias.get(tagKey(p.gamertag));
+            return main ? { ...p, gamertag: main } : p;
+        });
+        const keys = renamed.map(p => tagKey(p.gamertag));
+        if (new Set(keys).size !== keys.length) return g;
+        return { ...g, players: renamed };
+    });
+}
 /** "el shine" -> "shine": así le dicen en el grupo a casi todos. */
 const sinArticulo = s => String(s || '').replace(/^(el|la|los|las)\s+/, '');
 /** Nombre de mapa comparable: "The Pit" ~ "the pit" ~ "thepit"; sin acentos. */
@@ -299,8 +322,25 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
         return tags;
     }
 
+    /**
+     * cuentas.json: { "cuenta alterna": "Gamertag principal" }. La misma
+     * persona con dos cuentas cuenta como una sola para el bot.
+     * @returns {Map<string, string>} tagKey(alterna) -> principal
+     */
+    function loadCuentas() {
+        const raw = readJson(path.join(ctx.outputDir, 'ai', 'cuentas.json'), {});
+        const out = new Map();
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            for (const [alt, main] of Object.entries(raw)) {
+                if (typeof main !== 'string' || !main.trim() || !tagKey(alt)) continue;
+                if (tagKey(alt) !== tagKey(main)) out.set(tagKey(alt), main.trim());
+            }
+        }
+        return out;
+    }
+
     async function buildIndex() {
-        const games = await ctx.gamesCache.getAllValidGamesWithPlayers(FORMAT);
+        const games = mergeAccounts(await ctx.gamesCache.getAllValidGamesWithPlayers(FORMAT), loadCuentas());
         const board = buildLeaderboard(games, { minGames });
         const apodosList = loadApodos();
 
@@ -1211,4 +1251,4 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
     return { run };
 }
 
-module.exports = { TOOL_DEFS, createToolRunner, safeTag, safeText, FORMAT, MAX_RESULT_CHARS };
+module.exports = { TOOL_DEFS, createToolRunner, safeTag, safeText, mergeAccounts, FORMAT, MAX_RESULT_CHARS };

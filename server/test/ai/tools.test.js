@@ -1674,3 +1674,33 @@ test('simular: si el capitán no jugó en el periodo usa su equipo más reciente
     assert.ok(/no jugó en el periodo/.test(r.origen_b));
     assert.ok(r.equipo_b.some(x => x.gt === 'Novato'));
 });
+
+// ---------------------------------------------------------------- cuentas alternas
+
+test('mergeAccounts: renombra la cuenta alterna sin mutar el cache y deja igual la partida donde chocarían', () => {
+    const { mergeAccounts } = require('../../ai/tools');
+    const games = [
+        { id: 1, players: [{ gamertag: 'ALT ' }, { gamertag: 'Otro' }] },
+        { id: 2, players: [{ gamertag: 'Main' }, { gamertag: 'Otro' }] },
+        { id: 3, players: [{ gamertag: 'alt' }, { gamertag: 'main' }] },
+    ];
+    const snap = JSON.stringify(games);
+    const out = mergeAccounts(games, new Map([['alt', 'Main']]));
+    assert.strictEqual(JSON.stringify(games), snap);
+    assert.deepStrictEqual(out[0].players.map(p => p.gamertag), ['Main', 'Otro']);
+    assert.strictEqual(out[1], games[1]);
+    assert.strictEqual(out[2], games[2]);
+    assert.strictEqual(mergeAccounts(games, new Map()), games);
+});
+
+test('cuentas.json: las partidas de la cuenta alterna suman a la principal y la alterna ya no sale', async () => {
+    const env = setup();
+    fs.writeFileSync(path.join(env.outputDir, 'ai', 'cuentas.json'), JSON.stringify({ novato: 'Kilo', basura: 42 }));
+    const snap = JSON.stringify(env.games);
+    const solo = await setup().run('jugador', { gamertag: 'Kilo' }, 'Luna');
+    const junto = await env.run('jugador', { gamertag: 'Kilo' }, 'Luna');
+    assert.strictEqual(junto.pj, solo.pj + 1);
+    const rank = await env.run('ranking', { metrica: 'partidas', limite: 10 }, 'Luna');
+    assert.ok(!JSON.stringify(rank).includes('Novato'));
+    assert.strictEqual(JSON.stringify(env.games), snap);
+});
