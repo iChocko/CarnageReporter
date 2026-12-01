@@ -502,7 +502,7 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
                 meta.modo = a.modo;
             }
         }
-        meta.partidas_en_periodo = games.length;
+        meta.partidas_del_grupo_en_periodo = games.length;
         return { games, pr, meta };
     }
 
@@ -561,7 +561,7 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
         if (ultimas) {
             games = games.filter(g => (g.players || []).some(p => lower(p.gamertag) === lower(r.tag))).slice(0, ultimas);
             f.meta.periodo = `sus últimas ${games.length} partidas` + (f.meta.periodo && !/todo/.test(f.meta.periodo) ? ` (${f.meta.periodo})` : '');
-            f.meta.partidas_en_periodo = games.length;
+            delete f.meta.partidas_del_grupo_en_periodo; // ya no es "del grupo": pj lo dice
         }
         const profile = computePlayerProfile(games, r.tag);
         if (!profile) return { gt: T.tag(r.tag), ...flags(r), ...f.meta, pj: 0, no_jugo_en_este_periodo: true, apodos: T.apodos() };

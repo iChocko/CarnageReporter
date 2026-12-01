@@ -295,7 +295,7 @@ test('ranking: forma por defecto (slayer, todo, mejor, 5 filas) con columnas y m
     assert.strictEqual(r.periodo, 'todo');
     assert.strictEqual(r.orden, 'mejor');
     assert.strictEqual(r.min_partidas, 2);
-    assert.strictEqual(r.partidas_en_periodo, 9);
+    assert.strictEqual(r.partidas_del_grupo_en_periodo, 9);
     assert.deepStrictEqual(r.cols, ['pos', 'gt', 'valor', 'pj', 'v', 'd', 'kd', 'kda', 'k', 'm', 'a', 'slayer', 'tier']);
     assert.strictEqual(r.filas.length, 5);
     r.filas.forEach((f, i) => { assert.strictEqual(f.length, r.cols.length); assert.strictEqual(f[0], i + 1); assert.strictEqual(f[2], f[11], 'valor = slayer'); });
@@ -363,7 +363,7 @@ test('ranking: min_partidas por periodo — todo=minGames(2), mes=3, semana=2, u
     for (const [periodo, [minPj, nGames]] of Object.entries(esperado)) {
         const r = await t.run('ranking', { periodo, limite: 10 });
         assert.strictEqual(r.min_partidas, minPj, periodo);
-        assert.strictEqual(r.partidas_en_periodo, nGames, periodo);
+        assert.strictEqual(r.partidas_del_grupo_en_periodo, nGames, periodo);
         assert.ok(r.filas.every(f => f[2] >= minPj), `${periodo}: fila con menos de ${minPj} partidas`);
     }
 });
@@ -414,7 +414,7 @@ test('ranking: sin partidas -> tabla vacía y sin lanzar', async () => {
     const r = await t.run('ranking', {});
     assert.deepStrictEqual(r.filas, []);
     assert.strictEqual(r.jugadores_en_tabla, 0);
-    assert.strictEqual(r.partidas_en_periodo, 0);
+    assert.strictEqual(r.partidas_del_grupo_en_periodo, 0);
 });
 
 // ---------------------------------------------------------------- jugador
@@ -553,12 +553,12 @@ test('jugador: periodo acota las partidas; un periodo sin partidas del jugador -
     const semana = await t.run('jugador', { gamertag: 'Shine', periodo: 'semana' });
     assert.strictEqual(semana.pj, 5);
     assert.strictEqual(semana.periodo, 'últimos 7 días');
-    assert.strictEqual(semana.partidas_en_periodo, 5);
+    assert.strictEqual(semana.partidas_del_grupo_en_periodo, 5);
     const sesion = await t.run('jugador', { gamertag: 'Shine', periodo: 'ultima_sesion' });
     assert.strictEqual(sesion.pj, 3);
     assert.strictEqual(sesion.periodo, 'última sesión');
     const sinPartidas = await t.run('jugador', { gamertag: 'Gordo', periodo: 'ultima_sesion' });
-    assert.deepStrictEqual(sinPartidas, { gt: 'Gordo', periodo: 'última sesión', partidas_en_periodo: 3, pj: 0, no_jugo_en_este_periodo: true });
+    assert.deepStrictEqual(sinPartidas, { gt: 'Gordo', periodo: 'última sesión', partidas_del_grupo_en_periodo: 3, pj: 0, no_jugo_en_este_periodo: true });
     assert.strictEqual((await t.run('jugador', { gamertag: 'Shine', periodo: 'siglo' })).periodo, 'todo');
 });
 
@@ -735,7 +735,7 @@ test('partidas con sesion "ultima": solo la última noche, con resumen', async (
     const t = setup();
     const r = await t.run('partidas', { sesion: 'ultima' });
     assert.strictEqual(r.total, 3);
-    assert.strictEqual(r.partidas_en_periodo, 3);
+    assert.strictEqual(r.partidas_del_grupo_en_periodo, 3);
     assert.strictEqual(r.periodo, 'última sesión');
     assert.strictEqual(r.partidas.length, 3);
     assert.strictEqual(r.resumen.desde, '30/11 11:40', 'inicio de la sesión (la partida más antigua de la noche) en hora CDMX');
@@ -1112,7 +1112,7 @@ test('PRODUCCIÓN #2: "el más manco de los últimos tres días" = ranking kd pe
         const r = await t.run('ranking', { metrica: 'kd', orden: 'peor', limite: 3, ...args });
         assert.ok(!r.error, JSON.stringify(r));
         assert.strictEqual(r.periodo, 'últimos 3 días');
-        assert.strictEqual(r.partidas_en_periodo, 8);
+        assert.strictEqual(r.partidas_del_grupo_en_periodo, 8);
         assert.strictEqual(r.min_partidas, 2);
         assert.deepStrictEqual(r.filas.map(f => f[1]), ['SSTomm', 'iShinedownN', 'Zeuz Zee']);
         assert.ok(!JSON.stringify(r).includes('Kendrick'));
@@ -1120,7 +1120,7 @@ test('PRODUCCIÓN #2: "el más manco de los últimos tres días" = ranking kd pe
     // "...de 4vs4 en customs"
     const c = await t.run('ranking', { metrica: 'kd', orden: 'peor', dias: 3, tipo: 'customs' });
     assert.strictEqual(c.tipo, 'customs');
-    assert.strictEqual(c.partidas_en_periodo, 4);
+    assert.strictEqual(c.partidas_del_grupo_en_periodo, 4);
 });
 
 test('conocidos: el random con stats de escándalo y 8 partidas no sale en ranking, records ni destacados; en listas es "random"', async () => {
@@ -1201,7 +1201,7 @@ test('apodos: objeto compacto {safeTag: apodo} con el PRIMER apodo del archivo, 
     assert.ok(rr.filas.some(f => f[1] === '__proto__'));
 });
 
-test('periodo: cada herramienta devuelve la etiqueta corta y partidas_en_periodo', async () => {
+test('periodo: cada herramienta devuelve la etiqueta corta y partidas_del_grupo_en_periodo', async () => {
     const t = prodSetup();
     const casos = [
         ['ranking', { metrica: 'kd' }], ['jugador', { gamertag: 'tom' }], ['versus', { a: 'tom', b: 'zeus' }],
@@ -1217,7 +1217,7 @@ test('periodo: cada herramienta devuelve la etiqueta corta y partidas_en_periodo
         for (const [per, label, n] of periodos) {
             const r = await t.run(name, { ...base, ...per });
             assert.strictEqual(r.periodo, label, `${name} ${JSON.stringify(per)}`);
-            assert.strictEqual(r.partidas_en_periodo, n, `${name} ${JSON.stringify(per)}`);
+            assert.strictEqual(r.partidas_del_grupo_en_periodo, n, `${name} ${JSON.stringify(per)}`);
         }
         const bad = await t.run(name, { ...base, periodo: 'rango', desde: '2026-02-31' });
         assert.deepStrictEqual(bad, { error: 'fecha_invalida', formato: 'YYYY-MM-DD' }, name);
@@ -1236,7 +1236,7 @@ test('ranking: min_partidas por periodo — hoy/ayer/ultima_sesion=1, dias/rango
 
 test('tipo: customs / matchmaking; sin is_matchmaking cuenta como custom; basura = todas', async () => {
     const t = prodSetup();
-    const n = async (tool, extra) => (await t.run(tool, { metrica: 'kd', gamertag: 'tom', a: 'tom', b: 'zeus', ...extra })).partidas_en_periodo;
+    const n = async (tool, extra) => (await t.run(tool, { metrica: 'kd', gamertag: 'tom', a: 'tom', b: 'zeus', ...extra })).partidas_del_grupo_en_periodo;
     for (const tool of ['ranking', 'jugador', 'versus', 'partidas', 'records']) {
         assert.strictEqual(await n(tool, { tipo: 'customs' }), 4, tool);
         assert.strictEqual(await n(tool, { tipo: 'matchmaking' }), 4, tool);
@@ -1257,7 +1257,7 @@ test('mapa: aproximado contra los mapas que existen (≥3 letras); basura -> map
     for (const q of ['the pit', 'The Pit', 'pit', 'THEPIT', 'the  pít', 'the pitt']) {
         const r = await t.run('ranking', { metrica: 'kd', mapa: q });
         assert.strictEqual(r.mapa, 'The Pit', q);
-        assert.strictEqual(r.partidas_en_periodo, 4, q);
+        assert.strictEqual(r.partidas_del_grupo_en_periodo, 4, q);
     }
     assert.strictEqual((await t.run('records', { metrica: 'kills', mapa: 'narros' })).mapa, 'Narrows');
     assert.strictEqual((await t.run('partidas', { mapa: 'narrows', limite: 10 })).partidas.every(x => x.mapa === 'Narrows'), true);
@@ -1270,7 +1270,7 @@ test('mapa: aproximado contra los mapas que existen (≥3 letras); basura -> map
     for (const junk of [null, '', '   ', 5, {}, ['pit']]) {
         const r = await t.run('ranking', { metrica: 'kd', mapa: junk });
         assert.ok(!r.error && !('mapa' in r), JSON.stringify(junk));
-        assert.strictEqual(r.partidas_en_periodo, 8);
+        assert.strictEqual(r.partidas_del_grupo_en_periodo, 8);
     }
     const largo = await t.raw('ranking', { metrica: 'kd', mapa: 'x'.repeat(10000) });
     assert.ok(largo.length < 3000);
@@ -1281,12 +1281,12 @@ test('modo: slayer / ctf / oddball / koth / assault / otro; valor fuera del enum
     const esperado = { slayer: 3, ctf: 1, oddball: 1, koth: 1, assault: 1, otro: 1 };
     for (const [modo, n] of Object.entries(esperado)) {
         const r = await t.run('partidas', { modo, limite: 10 });
-        assert.strictEqual(r.partidas_en_periodo, n, modo);
+        assert.strictEqual(r.partidas_del_grupo_en_periodo, n, modo);
         assert.strictEqual(r.modo, modo);
     }
     const combinado = await t.run('ranking', { metrica: 'kd', modo: 'slayer', mapa: 'pit', tipo: 'matchmaking' });
-    assert.deepStrictEqual([combinado.partidas_en_periodo, combinado.mapa, combinado.modo, combinado.tipo], [3, 'The Pit', 'slayer', 'matchmaking']);
-    assert.strictEqual((await t.run('ranking', { metrica: 'kd', modo: 'infection' })).partidas_en_periodo, 8);
+    assert.deepStrictEqual([combinado.partidas_del_grupo_en_periodo, combinado.mapa, combinado.modo, combinado.tipo], [3, 'The Pit', 'slayer', 'matchmaking']);
+    assert.strictEqual((await t.run('ranking', { metrica: 'kd', modo: 'infection' })).partidas_del_grupo_en_periodo, 8);
 });
 
 test('records: una partida por fila, cada métrica ordena y trae k-m-a, mapa, fecha y tipo', async () => {
