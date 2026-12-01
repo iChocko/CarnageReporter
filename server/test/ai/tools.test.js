@@ -119,12 +119,12 @@ function strings(v, acc = []) {
     return acc;
 }
 
-const TOOLS = ['ranking', 'jugador', 'versus', 'partidas', 'records', 'torneo', 'equipos'];
+const TOOLS = ['ranking', 'jugador', 'versus', 'partidas', 'records', 'torneo', 'equipos', 'balance'];
 const SENDER = { senderTag: 'Luna' };
 
 // ---------------------------------------------------------------- definiciones
 
-test('TOOL_DEFS: siete herramientas function con nombre, descripción y parámetros de tipo objeto', () => {
+test('TOOL_DEFS: ocho herramientas function con nombre, descripción y parámetros de tipo objeto', () => {
     assert.deepStrictEqual(TOOL_DEFS.map(t => t.name), TOOLS);
     for (const t of TOOL_DEFS) {
         assert.strictEqual(t.type, 'function');
@@ -1499,7 +1499,10 @@ test('equipos: cuenta impar, menos de 4 o más de 16 -> error con la cuenta', as
     assert.deepStrictEqual(await t.run('equipos', { jugadores: ['Shine', 'Pepe'] }), { error: 'faltan_jugadores', jugadores: 2, minimo: 4 });
     const muchos = Array.from({ length: 18 }, (_, i) => `jugador${i}`);
     assert.deepStrictEqual(await t.run('equipos', { jugadores: muchos }), { error: 'demasiados_jugadores', jugadores: 18, maximo: 16 });
-    for (const jugadores of [undefined, null, 'Shine, Pepe, Luna, Toro', {}, 5]) {
+    for (const jugadores of [undefined, null]) {
+        assert.ok(!(await t.run('equipos', { jugadores })).error, 'sin lista = automático');
+    }
+    for (const jugadores of ['Shine, Pepe, Luna, Toro', {}, 5]) {
         assert.deepStrictEqual(await t.run('equipos', { jugadores }), { error: 'faltan_jugadores', jugadores: 0, minimo: 4 }, String(jugadores));
     }
 });
@@ -1566,4 +1569,62 @@ test('equipos SEGURIDAD: gamertag hostil (por su forma cruda o saneada) sale san
         for (const g of gts) assert.ok(SAFE_TAG_RE.test(g), g);
         for (const s of strings(r)) assert.ok(!s.includes('@') && !/^\s*[!/]/.test(s), s);
     }
+});
+
+
+// ---------------------------------------------------------------- equipos automáticos y balance
+
+test('equipos sin lista: toma a los 8 del grupo que más jugaron anoche; el resto a la banca', async () => {
+    const { run } = setup();
+    const r = await run('equipos', {});
+    assert.ok(!r.error, JSON.stringify(r));
+    const todos = [...r.equipo_a, ...r.equipo_b].map(x => x.gt).sort();
+    assert.deepStrictEqual(todos, ['Kilo', 'Luna', 'Neo', 'Pepe', 'Rayo', 'Shine', 'Toro', 'Zeta']);
+    assert.ok(/8 del grupo/.test(r.elegidos));
+    assert.strictEqual(r.banca.length, 2);
+    assert.ok(!JSON.stringify(r).includes('Rand0m'));
+});
+
+test('equipos: num_equipos reparte parejo en 3 o 4 equipos y valida divisibilidad', async () => {
+    const { run } = setup();
+    const r = await run('equipos', { jugadores: ['Shine', 'Pepe', 'Luna', 'Toro', 'Rayo', 'Neo', 'Zeta', 'Kilo', 'Novato'], num_equipos: 3 });
+    assert.ok(!r.error, JSON.stringify(r));
+    assert.strictEqual(r.equipos.length, 3);
+    assert.ok(r.equipos.every(t => t.length === 3));
+    assert.strictEqual(r.fuerzas.length, 3);
+    assert.ok(r.parejo_pct >= 0 && r.parejo_pct <= 100);
+    const bad = await run('equipos', { jugadores: ['Shine', 'Pepe', 'Luna', 'Toro', 'Rayo', 'Neo', 'Zeta', 'Kilo'], num_equipos: 3 });
+    assert.strictEqual(bad.error, 'no_se_reparten_parejo');
+});
+
+test('equipos sin lista en un periodo sin gente -> pocos_jugadores_en_periodo', async () => {
+    const { run } = setup();
+    const r = await run('equipos', { periodo: 'dias', dias: 1, tipo: 'matchmaking' });
+    assert.strictEqual(r.error, 'pocos_jugadores_en_periodo');
+});
+
+test('balance: agrupa enfrentamientos de anoche con serie, papel e índice; nombres saneados', async () => {
+    const { run, raw } = setup();
+    const r = await run('balance', {});
+    assert.ok(!r.error, JSON.stringify(r));
+    assert.ok(Array.isArray(r.enfrentamientos) && r.enfrentamientos.length === 3);
+    const ids = r.enfrentamientos.map(e => e.n);
+    assert.ok(ids.includes(r.mas_parejo) && ids.includes(r.mas_disparejo));
+    for (const e of r.enfrentamientos) {
+        assert.ok(e.indice_parejo >= 0 && e.indice_parejo <= 100);
+        assert.ok(/^\d+-\d+/.test(e.serie));
+        assert.strictEqual(e.equipo_a.length, 4);
+    }
+    assert.strictEqual(r.partidas.length, 3);
+    const out = await raw('balance', {});
+    assert.ok(!out.includes('Rand0m') && !out.includes('!anular') && !out.includes('5215512345678'));
+});
+
+test('balanceKTeams: 16 jugadores en 4 equipos de 4, todos una vez, casi parejos', () => {
+    const { balanceKTeams } = require('../../utils/teams');
+    const players = Array.from({ length: 16 }, (_, i) => ({ name: `p${i}`, skill: 30 + i * 3 }));
+    const r = balanceKTeams(players, 4, () => 0.5);
+    assert.strictEqual(r.teams.length, 4);
+    assert.deepStrictEqual(r.teams.flat().sort(), players.map(p => p.name).sort());
+    assert.ok(r.balancePct >= 97, String(r.balancePct));
 });

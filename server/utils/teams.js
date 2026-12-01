@@ -78,6 +78,65 @@ function balanceTeams(players, rng = Math.random) {
 }
 
 /**
+ * Reparte N jugadores en K equipos del mismo tamaño (K = 2..4, N múltiplo de K).
+ * Con K=2 usa balanceTeams (fuerza bruta). Con más equipos la fuerza bruta no
+ * cabe: reparto tipo "draft" y luego intercambios de a dos mientras bajen la
+ * diferencia entre el equipo más fuerte y el más débil, con varios arranques.
+ * @param {Array<{name:string, skill:number}>} players
+ * @param {number} k
+ * @param {function} [rng]
+ * @returns {{teams: string[][], strengths: number[], balancePct: number}}
+ */
+function balanceKTeams(players, k, rng = Math.random) {
+    if (k === 2) {
+        const r = balanceTeams(players, rng);
+        return { teams: [r.teamA, r.teamB], strengths: [r.strengthA, r.strengthB], balancePct: r.balancePct };
+    }
+    const size = players.length / k;
+    const spread = ts => {
+        const sums = ts.map(t => t.reduce((a, p) => a + p.skill, 0));
+        return Math.max(...sums) - Math.min(...sums);
+    };
+    let best = null;
+    for (let start = 0; start < 12; start++) {
+        // Draft en serpiente sobre una lista casi ordenada (ruido leve = variedad).
+        const order = [...players].sort((a, b) => (b.skill + rng() * 2) - (a.skill + rng() * 2));
+        const ts = Array.from({ length: k }, () => []);
+        order.forEach((p, i) => {
+            const round = Math.floor(i / k);
+            const pos = i % k;
+            ts[round % 2 === 0 ? pos : k - 1 - pos].push(p);
+        });
+        for (let improved = true, guard = 0; improved && guard < 200; guard++) {
+            improved = false;
+            const cur = spread(ts);
+            outer:
+            for (let a = 0; a < k; a++) {
+                for (let b = a + 1; b < k; b++) {
+                    for (let i = 0; i < size; i++) {
+                        for (let j = 0; j < size; j++) {
+                            [ts[a][i], ts[b][j]] = [ts[b][j], ts[a][i]];
+                            if (spread(ts) < cur - 1e-9) { improved = true; break outer; }
+                            [ts[a][i], ts[b][j]] = [ts[b][j], ts[a][i]];
+                        }
+                    }
+                }
+            }
+        }
+        const sp = spread(ts);
+        if (!best || sp < best.sp) best = { sp, ts: ts.map(t => [...t]) };
+    }
+    const sums = best.ts.map(t => t.reduce((a, p) => a + p.skill, 0));
+    // Misma escala que balanceTeams: 1 - (fuerte - débil) / (2 × promedio).
+    const mean = sums.reduce((a, b) => a + b, 0) / k;
+    return {
+        teams: best.ts.map(t => t.map(p => p.name)),
+        strengths: sums.map(x => Math.round(x * 10) / 10),
+        balancePct: mean > 0 ? Math.round(100 * (1 - (Math.max(...sums) - Math.min(...sums)) / (2 * mean))) : 100,
+    };
+}
+
+/**
  * Aplica shrinkage bayesiano: acerca el score a la media según cuántas partidas tenga.
  * pocas partidas -> pesa más la media; muchas -> pesa más su score real.
  */
@@ -323,6 +382,7 @@ function formatPairingsMessage(roster4, ranked, mentionJidByLower) {
 }
 
 module.exports = {
+    balanceKTeams,
     balanceTeams, shrinkSkill, parsePlayerList, halfSubsetsWithZero, SHRINK_K,
     computeSkillIndex, resolveRoster, validateRoster, formatTeamsMessage,
     rankPairings, formatPairingsMessage, duoAdjustment, stripMentionTokens,

@@ -27,7 +27,7 @@ const { getTorneoResult, loadRawConfig } = require('../domain/torneo');
 const { modeOf } = require('../utils/torneo');
 const { formatCDMXDateTime } = require('../utils/cdmxTime');
 const { readJson } = require('../state/jsonStore');
-const { computeSkillIndex, shrinkSkill, balanceTeams, balanceLabel, validateRoster } = require('../utils/teams');
+const { computeSkillIndex, shrinkSkill, balanceKTeams, balanceLabel, validateRoster } = require('../utils/teams');
 
 const FORMAT = '4v4';
 const MAX_RESULT_CHARS = 3000;
@@ -38,7 +38,7 @@ const MODOS = ['slayer', 'ctf', 'oddball', 'koth', 'assault', 'otro'];
 // Columnas que se pueden sacrificar (en este orden) si la tabla no cabe.
 const COLS_OPCIONALES = ['tier', 'kda', 'slayer', 'a', 'tipo'];
 // Listas que se recortan (por el final) si aun así no cabe.
-const LISTAS = ['filas', 'partidas', 'ultimas', 'mapas', 'duplas', 'series', 'mapas_disponibles'];
+const LISTAS = ['filas', 'partidas', 'ultimas', 'mapas', 'duplas', 'series', 'mapas_disponibles', 'enfrentamientos', 'banca'];
 const TOO_BIG = JSON.stringify({ error: 'resultado_demasiado_grande' });
 // equipos: ventana por defecto (partidas de cada uno) y fuerza del jalón hacia
 // su histórico. K=6 > SHRINK_K de !equipos a propósito: aquí el "prior" no es
@@ -192,18 +192,22 @@ const TOOL_DEFS = [
     {
         type: 'function',
         name: 'equipos',
-        description: 'Arma equipos parejos / balancea.',
+        description: 'Arma equipos parejos. Sin jugadores: toma a los que jugaron en el periodo (default anoche).',
         parameters: {
             type: 'object',
-            // ultimas 1-100 y 4-16 jugadores los acota el handler. desde/hasta
-            // (y periodo "rango") no se anuncian para que TOOL_DEFS quepa en
-            // ~4000: nadie balancea por rango de fechas. Si llegan, se respetan.
+            // ultimas 1-100, 4-16 jugadores y 2-4 equipos los acota el handler.
+            // desde/hasta (periodo "rango") no se anuncian: TOOL_DEFS chico.
             properties: {
-                jugadores: { type: 'array', items: GT }, ultimas: { type: 'integer' },
+                jugadores: { type: 'array', items: GT }, num_equipos: { type: 'integer' }, ultimas: { type: 'integer' },
                 periodo: { type: 'string', enum: PERIODOS.filter(p => p !== 'rango') }, dias: P_PERIODO.dias, tipo: P_PERIODO.tipo,
             },
-            required: ['jugadores'],
         },
+    },
+    {
+        type: 'function',
+        name: 'balance',
+        description: 'Qué tan parejas estuvieron las partidas/equipos del periodo (default anoche): enfrentamientos, más parejo y más disparejo.',
+        parameters: { type: 'object', properties: { ...P_PERIODO } },
     },
 ];
 
@@ -741,8 +745,53 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
         return r;
     }
 
+    const PERIOD_KEYS = ['periodo', 'dias', 'desde', 'hasta'];
+    const hasPeriod = a => PERIOD_KEYS.some(k => a[k] != null && a[k] !== '');
+
+    /**
+     * "Arma equipos con los de anoche": sin lista, los jugadores salen del
+     * periodo (default la última sesión). Solo gente del grupo; los que más
+     * jugaron primero y, a igualdad, el que jugó más tarde (sigue conectado).
+     * Por default 8 (dos de 4); con num_equipos, 4 por equipo.
+     */
+    function poolFromPeriod(a, idx, numEq) {
+        const args = hasPeriod(a) ? a : { ...a, periodo: 'ultima_sesion' };
+        const f = applyFilters(args, idx);
+        if (f.error) return f;
+        const cnt = new Map();
+        for (const g of f.games) {
+            const ts = new Date(g.timestamp).getTime() || 0;
+            for (const p of g.players || []) {
+                const k = lower(p.gamertag);
+                if (!idx.visible.has(k)) continue;
+                const c = cnt.get(k) || { tag: idx.visible.get(k), n: 0, last: 0 };
+                c.n++;
+                c.last = Math.max(c.last, ts);
+                cnt.set(k, c);
+            }
+        }
+        const list = [...cnt.values()].sort((x, y) => (y.n - x.n) || (y.last - x.last));
+        const k = numEq || 2;
+        let size = Math.min(numEq ? 4 * k : 8, list.length);
+        size -= size % k;
+        if (k === 2 && size % 2) size--;
+        if (size < Math.max(4, 2 * k)) {
+            return { error: 'pocos_jugadores_en_periodo', jugadores: list.length, ...f.meta };
+        }
+        return { tags: list.slice(0, size).map(x => x.tag), banca: list.slice(size).map(x => x.tag), args, meta: f.meta };
+    }
+
     function equipos(a, idx, senderTag) {
-        const pedidos = Array.isArray(a.jugadores) ? a.jugadores : [];
+        const numEq = a.num_equipos == null ? null : clampInt(a.num_equipos, 2, 2, 4);
+        // Sin lista (o lista vacía) = automático. Basura en vez de lista
+        // (texto, objeto) es error del modelo: se rechaza, no se adivina.
+        const auto = a.jugadores == null || (Array.isArray(a.jugadores) && a.jugadores.length === 0);
+        let pool = null;
+        if (auto) {
+            pool = poolFromPeriod(a, idx, numEq);
+            if (pool.error) return pool;
+        }
+        const pedidos = auto ? pool.tags : (Array.isArray(a.jugadores) ? a.jugadores : []);
         // Tope ANTES de resolver: con más de 16 no hay balance posible y no
         // vale la pena resolver una lista arbitrariamente larga del modelo.
         if (pedidos.length > 16) return { error: 'demasiados_jugadores', jugadores: pedidos.length, maximo: 16 };
@@ -784,16 +833,23 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
         if (repetidos.length) return { error: 'jugadores_repetidos', repetidos };
         // Misma regla que !equipos (validateRoster), pero devolviendo códigos:
         // el texto en español lo pone el modelo con su estilo.
-        if (!validateRoster(resueltos.map(r => r.tag)).ok) {
-            const n = resueltos.length;
+        const k = numEq || 2;
+        const n = resueltos.length;
+        if (k === 2 && !validateRoster(resueltos.map(r => r.tag)).ok) {
             return n < 4 ? { error: 'faltan_jugadores', jugadores: n, minimo: 4 } : { error: 'numero_impar', jugadores: n };
+        }
+        if (k > 2 && (n < 2 * k || n % k !== 0)) {
+            return { error: 'no_se_reparten_parejo', jugadores: n, equipos: k };
         }
 
         // Ventana: ultimas N > periodo > últimas 20 de cada uno. "tipo" aplica
         // siempre; el periodo solo si lo pidieron (applyFilters sin periodo = todo).
+        // Automático sin "ultimas": se califica con lo que jugaron en ESE periodo
+        // (jalado hacia su histórico), que es lo que pidió quien pregunta.
         const ultimas = a.ultimas == null ? null : clampInt(a.ultimas, null, 1, 100);
-        const conPeriodo = ultimas == null && ['periodo', 'dias', 'desde', 'hasta'].some(k => a[k] != null && a[k] !== '');
-        const f = applyFilters(conPeriodo ? a : { tipo: a.tipo }, idx);
+        const winArgs = auto ? pool.args : a;
+        const conPeriodo = ultimas == null && hasPeriod(winArgs);
+        const f = applyFilters(conPeriodo ? winArgs : { tipo: a.tipo }, idx);
         if (f.error) return f;
         const porJugador = conPeriodo ? null : (ultimas || EQ_DEFAULT_ULTIMAS);
         // Copia ordenada reciente -> antiguo: no se confía en el orden del
@@ -827,7 +883,7 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
         });
 
         const byName = new Map(jugadores.map(j => [j.r.tag, j]));
-        const res = balanceTeams(jugadores.map(j => ({ name: j.r.tag, skill: j.skill })), rng);
+        const res = balanceKTeams(jugadores.map(j => ({ name: j.r.tag, skill: j.skill })), k, rng);
         const fila = name => {
             const j = byName.get(name);
             return { gt: T.tag(name), rating: Math.round(j.skill * 10) / 10, forma: j.forma, pj_ventana: j.n };
@@ -838,15 +894,17 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
         const aprox = lista(j => j.r.aprox);
         const fuera = lista(j => j.r.conocido === false);
 
+        const reparto = k === 2
+            ? { equipo_a: equipo(res.teams[0]), equipo_b: equipo(res.teams[1]), fuerza_a: res.strengths[0], fuerza_b: res.strengths[1] }
+            : { equipos: res.teams.map(equipo), fuerzas: res.strengths };
         return {
+            ...(auto ? { elegidos: `los ${n} del grupo que más jugaron (${pool.meta.periodo})` } : {}),
+            ...(auto && pool.banca.length ? { banca: pool.banca.map(t => T.tag(t)) } : {}),
             ventana: porJugador ? `últimas ${porJugador} partidas de cada uno` : f.meta.periodo,
             ...(f.meta.tipo ? { tipo: f.meta.tipo } : {}),
             parejo_pct: res.balancePct,
             nivel: balanceLabel(res.balancePct),
-            equipo_a: equipo(res.teamA),
-            equipo_b: equipo(res.teamB),
-            fuerza_a: res.strengthA,
-            fuerza_b: res.strengthB,
+            ...reparto,
             ...(estimados.length ? { estimados } : {}),
             ...(aprox.length ? { aprox } : {}),
             ...(fuera.length ? { conocido: false, no_son_del_grupo: fuera } : {}),
@@ -854,7 +912,109 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
         };
     }
 
-    const HANDLERS = { ranking, jugador, versus, partidas, records, equipos };
+    /**
+     * ¿Qué tan parejas estuvieron las retas? Por partida: qué tan cerrado
+     * quedó el marcador y qué tan parejos eran los equipos "en papel"
+     * (rating histórico de cada quien). Luego se agrupan por enfrentamiento
+     * (los mismos 2 equipos) para decir cuál fue el más parejo y el más
+     * disparejo. Por default la última sesión y solo customs (en matchmaking
+     * los equipos no los arma el grupo); si no hubo customs, todas.
+     */
+    function balance(a, idx) {
+        const args = hasPeriod(a) ? { ...a } : { ...a, periodo: 'ultima_sesion' };
+        let f = applyFilters({ ...args, tipo: a.tipo || 'customs' }, idx);
+        if (f.error) return f;
+        if (!a.tipo && f.games.length === 0) f = applyFilters({ ...args, tipo: 'todas' }, idx);
+        const T = tagger(idx);
+        const hist = computeSkillIndex(idx.games);
+        const rating = tag => {
+            const h = hist.byLower.get(lower(tag));
+            return h && h.games > 0 ? shrinkSkill(h.score, h.games, hist.mean) : hist.mean;
+        };
+        const pct = (x, y) => (x + y > 0 ? Math.round(100 * (1 - Math.abs(x - y) / (x + y))) : 100);
+
+        const crono = [...f.games].sort((x, y) => new Date(x.timestamp) - new Date(y.timestamp));
+        const enf = new Map();
+        const partidas = [];
+        const tot = { cerradas: 0, palizas: 0, conFavorito: 0, favoritoGano: 0 };
+        for (const g of crono) {
+            const teams = new Map();
+            for (const p of g.players || []) {
+                const tid = p.team_id ?? 0;
+                if (!teams.has(tid)) teams.set(tid, { score: 0, kills: 0, tags: [] });
+                const t = teams.get(tid);
+                t.score += num(p.score);
+                t.kills += num(p.kills);
+                t.tags.push(p.gamertag);
+            }
+            if (teams.size !== 2) continue;
+            const [A, B] = [...teams.values()].map(t => ({
+                ...t, key: t.tags.map(lower).sort().join('|'), fuerza: t.tags.reduce((s2, x) => s2 + rating(x), 0),
+            })).sort((x, y) => (x.key < y.key ? -1 : 1));
+            const id = `${A.key}#${B.key}`;
+            if (!enf.has(id)) {
+                enf.set(id, { n: enf.size + 1, A, B, pj: 0, va: 0, vb: 0, emp: 0, cerr: 0, killsA: 0, killsB: 0, papel: pct(A.fuerza, B.fuerza) });
+            }
+            const e = enf.get(id);
+            const cerrado = Math.round(100 * (1 - Math.abs(A.score - B.score) / Math.max(A.score, B.score, 1)));
+            e.pj++;
+            e.cerr += cerrado;
+            if (cerrado >= 80) tot.cerradas++;
+            if (cerrado < 50) tot.palizas++;
+            // Favorito "en papel" con 3%+ de ventaja de rating: ¿ganó?
+            if (A.score !== B.score && Math.abs(A.fuerza - B.fuerza) / Math.max(A.fuerza + B.fuerza, 1) >= 0.015) {
+                tot.conFavorito++;
+                if ((A.fuerza > B.fuerza) === (A.score > B.score)) tot.favoritoGano++;
+            }
+            e.killsA += A.kills;
+            e.killsB += B.kills;
+            if (A.score > B.score) e.va++; else if (B.score > A.score) e.vb++; else e.emp++;
+            partidas.push({ enf: e.n, mapa: safeText(g.map_name, 16), modo: safeText(g.game_type_name, 18), marcador: `${A.score}-${B.score}`, cerrado_pct: cerrado });
+        }
+        if (!enf.size) return { ...f.meta, enfrentamientos: [], nota: 'no_hubo_partidas_de_dos_equipos' };
+
+        const nombres = tags => [...tags].sort((x, y) => rating(y) - rating(x)).map(t => T.show(t));
+        const lista = [...enf.values()].map(e => {
+            const serie = e.pj > 0 ? Math.round(100 * (1 - Math.abs(e.va - e.vb) / e.pj)) : 100;
+            const cerrado = Math.round(e.cerr / e.pj);
+            // Índice: el marcador pesa más que el papel; la serie castiga barridas.
+            const indice = Math.round(0.5 * cerrado + 0.3 * serie + 0.2 * e.papel);
+            return {
+                n: e.n,
+                equipo_a: nombres(e.A.tags), equipo_b: nombres(e.B.tags),
+                pj: e.pj, serie: `${e.va}-${e.vb}${e.emp ? `-${e.emp}` : ''}`,
+                kills: `${e.killsA}-${e.killsB}`,
+                papel_pct: e.papel, favorito_papel: e.A.fuerza === e.B.fuerza ? null : (e.A.fuerza > e.B.fuerza ? 'a' : 'b'),
+                cerrado_prom_pct: cerrado, indice_parejo: indice,
+            };
+        });
+        const orden = [...lista].sort((x, y) => (y.indice_parejo - x.indice_parejo) || (y.pj - x.pj));
+        // Con 1 sola partida un enfrentamiento puede salir "perfecto" de chiripa:
+        // para mejor/peor se prefieren los de 2+ partidas si los hay.
+        const serios = orden.filter(e => e.pj >= 2);
+        const base = serios.length >= 2 ? serios : orden;
+        const jugadas = partidas.length;
+        return {
+            ...f.meta,
+            resumen: {
+                partidas_2_equipos: jugadas,
+                enfrentamientos: lista.length,
+                cerradas: tot.cerradas,
+                palizas: tot.palizas,
+                cerrado_prom_pct: jugadas ? Math.round(partidas.reduce((x, p2) => x + p2.cerrado_pct, 0) / jugadas) : 0,
+                favorito_en_papel_gano: `${tot.favoritoGano} de ${tot.conFavorito}`,
+            },
+            criterio: 'cerrada = marcador a 80%+; paliza = menos de 50%. indice_parejo 0-100 = 50% marcador + 30% serie repartida + 20% parejos en papel (rating histórico)',
+            mas_parejo: base[0].n,
+            mas_disparejo: base[base.length - 1].n,
+            // Primero el más parejo y el más disparejo: si hay que recortar, se quedan.
+            enfrentamientos: [base[0], base[base.length - 1], ...orden.filter(e => e !== base[0] && e !== base[base.length - 1])].slice(0, 6),
+            partidas: partidas.slice(-12),
+            apodos: T.apodos(),
+        };
+    }
+
+    const HANDLERS = { ranking, jugador, versus, partidas, records, equipos, balance };
 
     /**
      * Ejecuta una herramienta. Nunca lanza: un error se devuelve como dato
