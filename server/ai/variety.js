@@ -67,7 +67,7 @@ function createRecent(max = RECENT_MAX) {
 /** Bloque que se pega al turno del usuario. */
 function styleBlock(style, recent = []) {
     const lines = [
-        'FORMA DE ESTA RESPUESTA (si piden lista, top, equipos o análisis de balance, usa las líneas y cifras que haga falta y aplica solo el cierre):',
+        'FORMA DE ESTA RESPUESTA (si piden lista, top, equipos, análisis de balance o un hipotético, usa las líneas y cifras que haga falta y aplica solo el cierre):',
         `- Largo: ${style.largo}.`,
         `- Entrada: ${style.angulo}.`,
         `- Cierre: ${style.cierre}.`,

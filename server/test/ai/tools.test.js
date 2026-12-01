@@ -119,12 +119,12 @@ function strings(v, acc = []) {
     return acc;
 }
 
-const TOOLS = ['ranking', 'jugador', 'versus', 'partidas', 'records', 'torneo', 'equipos', 'balance'];
+const TOOLS = ['ranking', 'jugador', 'versus', 'partidas', 'records', 'torneo', 'equipos', 'balance', 'simular'];
 const SENDER = { senderTag: 'Luna' };
 
 // ---------------------------------------------------------------- definiciones
 
-test('TOOL_DEFS: ocho herramientas function con nombre, descripción y parámetros de tipo objeto', () => {
+test('TOOL_DEFS: nueve herramientas function con nombre, descripción y parámetros de tipo objeto', () => {
     assert.deepStrictEqual(TOOL_DEFS.map(t => t.name), TOOLS);
     for (const t of TOOL_DEFS) {
         assert.strictEqual(t.type, 'function');
@@ -1627,4 +1627,50 @@ test('balanceKTeams: 16 jugadores en 4 equipos de 4, todos una vez, casi parejos
     assert.strictEqual(r.teams.length, 4);
     assert.deepStrictEqual(r.teams.flat().sort(), players.map(p => p.name).sort());
     assert.ok(r.balancePct >= 97, String(r.balancePct));
+});
+
+
+// ---------------------------------------------------------------- simular
+
+test('simular: "el equipo de X" vs "el de Y" de anoche, probabilidades coherentes y lo que pasó de verdad', async () => {
+    const { run, raw } = setup();
+    const r = await run('simular', { a: 'Shine', b: 'Rayo', mejor_de: 5 });
+    assert.ok(!r.error, JSON.stringify(r));
+    assert.deepStrictEqual(r.equipo_a.map(x => x.gt).sort(), ['Luna', 'Pepe', 'Shine', 'Toro']);
+    assert.deepStrictEqual(r.equipo_b.map(x => x.gt).sort(), ['Kilo', 'Neo', 'Rayo', 'Zeta']);
+    assert.deepStrictEqual(r.real_en_periodo, { pj: 1, gana_a: 1, gana_b: 0 });
+    assert.strictEqual(r.mejor_de, 5);
+    assert.strictEqual(r.prob_serie_a_pct + r.prob_serie_b_pct, 100);
+    assert.ok(r.prob_partida_a_pct >= 5 && r.prob_partida_a_pct <= 95);
+    // En una serie larga el favorito de cada partida es MÁS favorito.
+    if (r.prob_partida_a_pct > 50) assert.ok(r.prob_serie_a_pct >= r.prob_partida_a_pct);
+    assert.ok(/^3-\d$|^\d-3$/.test(r.marcador_mas_probable));
+    assert.ok(!(await raw('simular', { a: 'Shine', b: 'Rayo' })).includes('5215512345678'));
+});
+
+test('simular: equipos con nombres, mejor_de inválido = 3, y nombres que se enciman -> error', async () => {
+    const { run } = setup();
+    const r = await run('simular', { equipo_a: ['Shine', 'Pepe'], equipo_b: ['Rayo', 'Neo'], mejor_de: 4 });
+    assert.ok(!r.error, JSON.stringify(r));
+    assert.strictEqual(r.mejor_de, 3);
+    const e = await run('simular', { a: 'Shine', b: 'Pepe' });
+    assert.strictEqual(e.error, 'equipos_comparten_jugadores');
+    assert.deepStrictEqual((await run('simular', { a: 'Shine' })).error, 'falta_equipo');
+    assert.strictEqual((await run('simular', { a: 'Shine', b: 'NoExiste123' })).error, 'jugador_no_encontrado');
+});
+
+test('simular: al mejor de 1 la serie es la partida y solo hay 1-0 o 0-1', async () => {
+    const { run } = setup();
+    const r = await run('simular', { a: 'Shine', b: 'Rayo', mejor_de: 1 });
+    assert.strictEqual(r.prob_serie_a_pct, r.prob_partida_a_pct);
+    assert.deepStrictEqual(r.marcadores.map(x => x.res).sort(), ['0-1', '1-0']);
+    assert.strictEqual(r.marcadores.reduce((t, x) => t + x.pct, 0), 100);
+});
+
+test('simular: si el capitán no jugó en el periodo usa su equipo más reciente', async () => {
+    const { run } = setup();
+    const r = await run('simular', { a: 'Shine', b: 'Novato', periodo: 'hoy' });
+    assert.ok(!r.error, JSON.stringify(r));
+    assert.ok(/no jugó en el periodo/.test(r.origen_b));
+    assert.ok(r.equipo_b.some(x => x.gt === 'Novato'));
 });

@@ -48,6 +48,13 @@ const EQ_DEFAULT_ULTIMAS = 20;
 const EQ_K = 6;
 const EQ_MIN_PJ = 5;     // menos partidas en la ventana = rating "estimado"
 const EQ_FORMA_PTS = 5;  // ±5 pts contra su histórico = arriba/abajo
+// simular: P(gana A) = 1 / (1 + e^(-(fuerzaA - fuerzaB) / SIM_S)). SIM_S salió
+// de ajustar 262 partidas 4v4 reales con ratings fuera de muestra (mejor
+// log-loss entre 19.5 en customs y 27.5 en todas; el favorito acertó ~65%).
+const SIM_S = 25;
+// Lo que de veras pasó entre esos mismos equipos pesa como SIM_K partidas.
+const SIM_K = 4;
+const SIM_MEJOR_DE = [1, 3, 5, 7, 9];
 
 const lower = s => String(s || '').toLowerCase();
 /** Clave de comparación de gamertags: sin mayúsculas ni espacios dobles (como roster.js). */
@@ -208,6 +215,19 @@ const TOOL_DEFS = [
         name: 'balance',
         description: 'Qué tan parejas estuvieron las partidas/equipos del periodo (default anoche): enfrentamientos, más parejo y más disparejo.',
         parameters: { type: 'object', properties: { ...P_PERIODO } },
+    },
+    {
+        type: 'function',
+        name: 'simular',
+        description: 'Hipotético: quién gana y con qué probabilidad, equipo vs equipo, al mejor de N. a/b = "el equipo de X" del periodo (default anoche); o equipo_a/equipo_b con nombres.',
+        parameters: {
+            type: 'object',
+            properties: {
+                a: GT, b: GT, equipo_a: { type: 'array', items: GT }, equipo_b: { type: 'array', items: GT },
+                mejor_de: { type: 'integer' }, ultimas: { type: 'integer' },
+                periodo: { type: 'string', enum: PERIODOS.filter(p => p !== 'rango') }, dias: P_PERIODO.dias, tipo: P_PERIODO.tipo,
+            },
+        },
     },
 ];
 
@@ -781,6 +801,46 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
         return { tags: list.slice(0, size).map(x => x.tag), banca: list.slice(size).map(x => x.tag), args, meta: f.meta };
     }
 
+    /**
+     * Rating de cada jugador para armar/simular equipos. Ventana: ultimas N >
+     * periodo > últimas 20 de cada uno; jalado hacia SU histórico (K=EQ_K)
+     * para que una racha corta no lo voltee todo.
+     * @param {Array<{tag: string}>} resueltos
+     */
+    function rateTags(resueltos, a, idx) {
+        const ultimas = a.ultimas == null ? null : clampInt(a.ultimas, null, 1, 100);
+        const conPeriodo = ultimas == null && hasPeriod(a);
+        const f = applyFilters(conPeriodo ? a : { tipo: a.tipo }, idx);
+        if (f.error) return f;
+        const porJugador = conPeriodo ? null : (ultimas || EQ_DEFAULT_ULTIMAS);
+        // Copia ordenada reciente -> antiguo: no se confía en el orden del
+        // cache y nunca se reordena su arreglo.
+        const recientes = porJugador ? [...f.games].sort((x, y) => new Date(y.timestamp) - new Date(x.timestamp)) : null;
+        const periodoIdx = conPeriodo ? computeSkillIndex(f.games) : null;
+        // Histórico = TODO el 4v4 (sin tipo ni periodo): "cómo juega
+        // normalmente", el ancla contra la que se mide la racha.
+        const hist = computeSkillIndex(idx.games);
+        const jugadores = resueltos.map(r => {
+            const k = lower(r.tag);
+            const h = hist.byLower.get(k);
+            const base = h && h.games > 0 ? shrinkSkill(h.score, h.games, hist.mean) : hist.mean;
+            let win;
+            if (porJugador) {
+                const mias = recientes.filter(g => (g.players || []).some(p => lower(p.gamertag) === k)).slice(0, porJugador);
+                win = mias.length ? computeSkillIndex(mias).byLower.get(k) : null;
+            } else win = periodoIdx.byLower.get(k);
+            const n = win ? win.games : 0;
+            const skill = n ? (n * win.score + EQ_K * base) / (n + EQ_K) : base;
+            const diff = skill - base;
+            return {
+                r, skill, n,
+                estimado: !h || h.games === 0 || n < EQ_MIN_PJ,
+                forma: diff >= EQ_FORMA_PTS ? 'arriba' : diff <= -EQ_FORMA_PTS ? 'abajo' : 'igual',
+            };
+        });
+        return { f, porJugador, jugadores };
+    }
+
     function equipos(a, idx, senderTag) {
         const numEq = a.num_equipos == null ? null : clampInt(a.num_equipos, 2, 2, 4);
         // Sin lista (o lista vacía) = automático. Basura en vez de lista
@@ -846,41 +906,11 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
         // siempre; el periodo solo si lo pidieron (applyFilters sin periodo = todo).
         // Automático sin "ultimas": se califica con lo que jugaron en ESE periodo
         // (jalado hacia su histórico), que es lo que pidió quien pregunta.
-        const ultimas = a.ultimas == null ? null : clampInt(a.ultimas, null, 1, 100);
-        const winArgs = auto ? pool.args : a;
-        const conPeriodo = ultimas == null && hasPeriod(winArgs);
-        const f = applyFilters(conPeriodo ? winArgs : { tipo: a.tipo }, idx);
-        if (f.error) return f;
-        const porJugador = conPeriodo ? null : (ultimas || EQ_DEFAULT_ULTIMAS);
-        // Copia ordenada reciente -> antiguo: no se confía en el orden del
-        // cache y nunca se reordena su arreglo.
-        const recientes = porJugador ? [...f.games].sort((x, y) => new Date(y.timestamp) - new Date(x.timestamp)) : null;
-        const periodoIdx = conPeriodo ? computeSkillIndex(f.games) : null;
-        // Histórico = TODO el 4v4 (sin tipo ni periodo): "cómo juega
-        // normalmente", el ancla contra la que se mide la racha.
-        const hist = computeSkillIndex(idx.games);
-
+        const winArgs = auto ? { ...pool.args, ultimas: a.ultimas } : a;
+        const rated = rateTags(resueltos, winArgs, idx);
+        if (rated.error) return rated;
+        const { f, porJugador, jugadores } = rated;
         const T = tagger(idx);
-        const jugadores = resueltos.map(r => {
-            const k = lower(r.tag);
-            const h = hist.byLower.get(k);
-            const base = h && h.games > 0 ? shrinkSkill(h.score, h.games, hist.mean) : hist.mean;
-            let win;
-            if (porJugador) {
-                const mias = recientes.filter(g => (g.players || []).some(p => lower(p.gamertag) === k)).slice(0, porJugador);
-                win = mias.length ? computeSkillIndex(mias).byLower.get(k) : null;
-            } else win = periodoIdx.byLower.get(k);
-            const n = win ? win.games : 0;
-            // Jalón hacia SU histórico (no a la media del grupo): una buena
-            // racha sube al jugador sin olvidar quién es.
-            const skill = n ? (n * win.score + EQ_K * base) / (n + EQ_K) : base;
-            const diff = skill - base;
-            return {
-                r, skill, n,
-                estimado: !h || h.games === 0 || n < EQ_MIN_PJ,
-                forma: diff >= EQ_FORMA_PTS ? 'arriba' : diff <= -EQ_FORMA_PTS ? 'abajo' : 'igual',
-            };
-        });
 
         const byName = new Map(jugadores.map(j => [j.r.tag, j]));
         const res = balanceKTeams(jugadores.map(j => ({ name: j.r.tag, skill: j.skill })), k, rng);
@@ -1014,7 +1044,145 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
         };
     }
 
-    const HANDLERS = { ranking, jugador, versus, partidas, records, equipos, balance };
+    /**
+     * "El equipo de X" en el periodo: la alineación con la que X jugó más
+     * veces (a igualdad, la más reciente). Devuelve los gamertags tal cual.
+     */
+    function lineupOf(tag, games) {
+        const k = lower(tag);
+        const seen = new Map();
+        for (const g of games) {
+            const teams = new Map();
+            for (const p of g.players || []) {
+                const tid = p.team_id ?? 0;
+                if (!teams.has(tid)) teams.set(tid, []);
+                teams.get(tid).push(p.gamertag);
+            }
+            for (const tags of teams.values()) {
+                if (!tags.some(t => lower(t) === k)) continue;
+                const key = tags.map(lower).sort().join('|');
+                const ts = new Date(g.timestamp).getTime() || 0;
+                const c = seen.get(key) || { tags, n: 0, last: 0 };
+                c.n++;
+                c.last = Math.max(c.last, ts);
+                seen.set(key, c);
+            }
+        }
+        const best = [...seen.values()].sort((x, y) => (y.n - x.n) || (y.last - x.last))[0];
+        return best ? { tags: best.tags, veces: best.n } : null;
+    }
+
+    /** Probabilidad de ganar una serie a primero en m, y cada marcador posible. */
+    function seriesOdds(p, mejorDe) {
+        const m = Math.ceil(mejorDe / 2);
+        const comb = (n, r) => { let c = 1; for (let i = 1; i <= r; i++) c = c * (n - r + i) / i; return c; };
+        const q = 1 - p;
+        const marcadores = [];
+        for (let j = 0; j < m; j++) {
+            marcadores.push({ res: `${m}-${j}`, gana: 'a', p: comb(m - 1 + j, j) * p ** m * q ** j });
+            marcadores.push({ res: `${j}-${m}`, gana: 'b', p: comb(m - 1 + j, j) * q ** m * p ** j });
+        }
+        const pa = marcadores.filter(x => x.gana === 'a').reduce((t, x) => t + x.p, 0);
+        marcadores.sort((x, y) => y.p - x.p);
+        return { pa, marcadores };
+    }
+
+    function simular(a, idx, senderTag) {
+        const mejorDe = SIM_MEJOR_DE.includes(Number(a.mejor_de)) ? Number(a.mejor_de) : 3;
+        const args = hasPeriod(a) ? a : { ...a, periodo: 'ultima_sesion' };
+        const f = applyFilters(args, idx);
+        if (f.error) return f;
+
+        const lado = (lista, capitan, cual) => {
+            if (Array.isArray(lista) && lista.length) {
+                if (lista.length > 8) return { error: 'demasiados_jugadores', equipo: cual };
+                const out = [];
+                for (const x of lista) {
+                    const r = resolveForTeams(x, idx, senderTag);
+                    if (r.error) return { error: 'jugadores_no_encontrados', equipo: cual, no_encontrados: [r.buscado || safeTag(x) || '?'] };
+                    out.push(r.tag);
+                }
+                return { tags: out, origen: 'nombrados' };
+            }
+            if (capitan == null || capitan === '') return { error: 'falta_equipo', equipo: cual };
+            const r = resolveTag(capitan, idx, senderTag);
+            if (r.error) return { ...r, equipo: cual };
+            const l = lineupOf(r.tag, f.games);
+            if (l) return { tags: l.tags, origen: `el equipo con el que ${safeTag(r.tag)} jugó más (${l.veces})`, capitan: r.tag };
+            // No jugó en el periodo: su equipo más usado en sus últimas 10 partidas.
+            const k = lower(r.tag);
+            const suyas = idx.games.filter(g => (g.players || []).some(p => lower(p.gamertag) === k))
+                .sort((x, y) => new Date(y.timestamp) - new Date(x.timestamp)).slice(0, 10);
+            const l2 = suyas.length ? lineupOf(r.tag, suyas) : null;
+            if (!l2) return { error: 'no_jugo_en_este_periodo', equipo: cual, gt: safeTag(r.tag), ...f.meta };
+            return { tags: l2.tags, origen: `no jugó en el periodo: su equipo más reciente (${fecha(suyas[0].timestamp)})`, capitan: r.tag };
+        };
+        const A = lado(a.equipo_a, a.a, 'a');
+        if (A.error) return A;
+        const B = lado(a.equipo_b, a.b, 'b');
+        if (B.error) return B;
+        const enA = new Set(A.tags.map(lower));
+        const comunes = B.tags.filter(t => enA.has(lower(t)));
+        if (comunes.length) {
+            return { error: 'equipos_comparten_jugadores', comunes: comunes.map(t => safeTag(t)), nota: 'Esos jugaron juntos: pide otro rival o di los equipos con nombres.' };
+        }
+
+        const rated = rateTags([...A.tags, ...B.tags].map(tag => ({ tag })), args, idx);
+        if (rated.error) return rated;
+        const byTag = new Map(rated.jugadores.map(j => [j.r.tag, j]));
+        // Con tamaños distintos se compara el promedio escalado a 4.
+        const fuerza = tags => (tags.reduce((t, x) => t + byTag.get(x).skill, 0) / tags.length) * 4;
+        const fa = fuerza(A.tags);
+        const fb = fuerza(B.tags);
+        const pModelo = 1 / (1 + Math.exp(-(fa - fb) / SIM_S));
+
+        // ¿Se enfrentaron de verdad esas mismas alineaciones en el periodo?
+        const keyA = A.tags.map(lower).sort().join('|');
+        const keyB = B.tags.map(lower).sort().join('|');
+        let va = 0, vb = 0;
+        for (const g of f.games) {
+            const teams = new Map();
+            for (const p of g.players || []) {
+                const tid = p.team_id ?? 0;
+                if (!teams.has(tid)) teams.set(tid, { score: 0, tags: [] });
+                teams.get(tid).score += num(p.score);
+                teams.get(tid).tags.push(lower(p.gamertag));
+            }
+            const list = [...teams.values()].map(t => ({ ...t, key: [...t.tags].sort().join('|') }));
+            const ta = list.find(t => t.key === keyA);
+            const tb = list.find(t => t.key === keyB);
+            if (!ta || !tb || ta.score === tb.score) continue;
+            if (ta.score > tb.score) va++; else vb++;
+        }
+        const pj = va + vb;
+        const p = Math.min(0.95, Math.max(0.05, (va + SIM_K * pModelo) / (pj + SIM_K)));
+        const serie = seriesOdds(p, mejorDe);
+        const pct = x => Math.round(100 * x);
+
+        const T = tagger(idx);
+        const fila = tag => {
+            const j = byTag.get(tag);
+            return { gt: T.show(tag), rating: Math.round(j.skill * 10) / 10, forma: j.forma };
+        };
+        const equipo = tags => tags.map(fila).sort((x, y) => y.rating - x.rating);
+        return {
+            ventana: rated.porJugador ? `últimas ${rated.porJugador} partidas de cada uno` : rated.f.meta.periodo,
+            equipo_a: equipo(A.tags), origen_a: A.origen,
+            equipo_b: equipo(B.tags), origen_b: B.origen,
+            fuerza_a: Math.round(fa * 10) / 10, fuerza_b: Math.round(fb * 10) / 10,
+            ...(pj ? { real_en_periodo: { pj, gana_a: va, gana_b: vb } } : {}),
+            prob_partida_a_pct: pct(p),
+            mejor_de: mejorDe,
+            prob_serie_a_pct: pct(serie.pa),
+            prob_serie_b_pct: 100 - pct(serie.pa),
+            marcador_mas_probable: serie.marcadores[0].res,
+            marcadores: serie.marcadores.slice(0, 4).map(x => ({ res: x.res, pct: pct(x.p) })),
+            confianza: 'modelo por rating: el favorito acierta ~65% de las partidas en el historial del grupo',
+            apodos: T.apodos(),
+        };
+    }
+
+    const HANDLERS = { ranking, jugador, versus, partidas, records, equipos, balance, simular };
 
     /**
      * Ejecuta una herramienta. Nunca lanza: un error se devuelve como dato
