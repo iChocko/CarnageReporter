@@ -21,7 +21,7 @@
 
 const log = require('../logger').child({ mod: 'ai' });
 const { SendError } = require('../messaging/port');
-const { identityFromJid, mergeIdentity, toLegacyJid } = require('../messaging/jid');
+const { mergeIdentity, toLegacyJid } = require('../messaging/jid');
 const { loadRoster, findByIdentity } = require('../utils/roster');
 const { isAdminSender } = require('../commands/admin');
 const { createGrokClient, GrokError } = require('./grokClient');
@@ -403,20 +403,8 @@ function createAiBot(whatsapp, ctx, deps = {}) {
                 return estadoText();
             }
 
-            const ts = Number(msg?.timestamp);
-            const m = {
-                id: msg?.id?._serialized || (typeof msg?.id === 'string' ? msg.id : null),
-                chatId: msg?.fromMe ? msg?.to : msg?.from,
-                format,
-                // fromMe SÍ vale aquí: el dueño escribe desde el número del bot.
-                fromMe: !!msg?.fromMe,
-                timestamp: Number.isFinite(ts) && ts > 0 ? ts * 1000 : now(),
-                sender: identityFromJid(senderId),
-                text,
-                mentions: [],
-                raw: msg,
-            };
-            await track(m, 'command');
+            // Preguntar es SOLO por mención: "!ia <algo>" que no sea una orden
+            // de admin se ignora en silencio (decisión del dueño del grupo).
         } catch (err) {
             logError(err, 'command');
         }

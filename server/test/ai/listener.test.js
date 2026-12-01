@@ -283,13 +283,14 @@ test('!ia on/off de un no-admin: silencio y no cambia nada', async () => {
     assert.strictEqual(bot.guard.isEnabled(), true);
 });
 
-test('!ia <pregunta>: pasa por el mismo pipeline (fromMe permitido) y devuelve falsy', async () => {
+test('!ia <pregunta>: se ignora; preguntar es solo por mención', async () => {
     const { port, client, command } = await setup();
-    const r = await command(q, { fromMe: true, id: 'cmd-1' });
-    assert.ok(!r);
-    assert.strictEqual(client.calls, 1);
-    assert.strictEqual(port.sent.length, 1);
-    assert.strictEqual(port.sent[0].quotedId, 'cmd-1');
+    for (const args of ['quién es el mejor', 'estado del torneo', '']) {
+        const reply = await command(args, { fromMe: true });
+        assert.ok(!reply);
+    }
+    assert.strictEqual(client.calls, 0);
+    assert.strictEqual(port.sent.length, 0);
 });
 
 test('lo enviado siempre empieza con 🤖 y ninguna línea con "!"', async () => {
@@ -374,14 +375,12 @@ test('el bot mencionado DESPUÉS de otra persona: es plática, no se contesta', 
     assert.strictEqual(port.sent.length, 0);
 });
 
-test('"!ia estado del torneo" es una pregunta, no la orden de admin "estado"', async () => {
+test('"!ia estado del torneo" no es la orden de admin "estado" (y tampoco se contesta)', async () => {
     const { port, client, command } = await setup();
-    // De un no-admin: como pregunta SÍ se atiende (como orden se ignoraría).
-    const reply = await command('estado del torneo', { sender: '5215577777777@c.us' });
+    const reply = await command('estado del torneo');
     assert.ok(!reply);
-    assert.strictEqual(client.calls, 1);
-    assert.strictEqual(port.sent.length, 1);
-    assert.match(port.sent[0].text, /^🤖 /);
+    assert.strictEqual(client.calls, 0);
+    assert.strictEqual(port.sent.length, 0);
 });
 
 test('"!ia estado" a secas sí es la orden de admin y no llama al modelo', async () => {
