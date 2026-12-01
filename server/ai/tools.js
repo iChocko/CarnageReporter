@@ -805,6 +805,37 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
         return r;
     }
 
+    /**
+     * "Legit Tomm" (faltó el separador): si el nombre completo no existe (o
+     * solo casa aproximado) pero sus palabras, en orden, son 2+ jugadores
+     * que casan sin aproximar, se parte. Un gamertag real con espacios
+     * ("Zeuz Zee") resuelve completo antes y nunca llega aquí.
+     * @returns {object[]} uno o varios resultados de resolveForTeams
+     */
+    function resolveMany(input, idx, senderTag) {
+        const r = resolveForTeams(input, idx, senderTag);
+        if (!r.error && !r.aprox) return [r];
+        const words = String(input == null ? '' : input).trim().split(/\s+/).filter(Boolean);
+        if (words.length < 2 || words.length > 8) return [r];
+        const strict = s => {
+            const x = resolveForTeams(s, idx, senderTag);
+            return x.error || x.aprox ? null : x;
+        };
+        // Partición en tramos consecutivos; gana la de MENOS piezas (respeta
+        // gamertags de varias palabras dentro del texto pegado).
+        const best = new Array(words.length + 1).fill(null);
+        best[0] = [];
+        for (let i = 1; i <= words.length; i++) {
+            for (let j = 0; j < i; j++) {
+                if (!best[j]) continue;
+                const x = strict(words.slice(j, i).join(' '));
+                if (x && (!best[i] || best[j].length + 1 < best[i].length)) best[i] = [...best[j], x];
+            }
+        }
+        const parts = best[words.length];
+        return parts && parts.length >= 2 ? parts : [r];
+    }
+
     const PERIOD_KEYS = ['periodo', 'dias', 'desde', 'hasta'];
     const hasPeriod = a => PERIOD_KEYS.some(k => a[k] != null && a[k] !== '');
 
@@ -900,11 +931,12 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
         const noEncontrados = [];
         let nota;
         for (const p of pedidos) {
-            const r = resolveForTeams(p, idx, senderTag);
-            if (r.error) {
-                noEncontrados.push(r.buscado || safeTag(p) || '?');
-                if (r.nota) nota = r.nota;
-            } else resueltos.push(r);
+            for (const r of resolveMany(p, idx, senderTag)) {
+                if (r.error) {
+                    noEncontrados.push(r.buscado || safeTag(p) || '?');
+                    if (r.nota) nota = r.nota;
+                } else resueltos.push(r);
+            }
         }
         if (noEncontrados.length) {
             // Sugerencias = gente del grupo que juega y NO está ya en la lista:
@@ -921,6 +953,7 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
                 apodos: T.apodos(),
             };
         }
+        if (resueltos.length > 16) return { error: 'demasiados_jugadores', jugadores: resueltos.length, maximo: 16 };
         // El mismo jugador por apodo y por gamertag es casi seguro un error de
         // quien pregunta: armar equipos con alguien "dos veces" no tiene sentido.
         const vistos = new Set();
@@ -1138,10 +1171,12 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
                 if (lista.length > 8) return { error: 'demasiados_jugadores', equipo: cual };
                 const out = [];
                 for (const x of lista) {
-                    const r = resolveForTeams(x, idx, senderTag);
-                    if (r.error) return { error: 'jugadores_no_encontrados', equipo: cual, no_encontrados: [r.buscado || safeTag(x) || '?'] };
-                    out.push(r.tag);
+                    for (const r of resolveMany(x, idx, senderTag)) {
+                        if (r.error) return { error: 'jugadores_no_encontrados', equipo: cual, no_encontrados: [r.buscado || safeTag(x) || '?'] };
+                        out.push(r.tag);
+                    }
                 }
+                if (out.length > 8) return { error: 'demasiados_jugadores', equipo: cual };
                 return { tags: out, origen: 'nombrados' };
             }
             if (capitan == null || capitan === '') return { error: 'falta_equipo', equipo: cual };

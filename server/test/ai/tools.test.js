@@ -1704,3 +1704,29 @@ test('cuentas.json: las partidas de la cuenta alterna suman a la principal y la 
     assert.ok(!JSON.stringify(rank).includes('Novato'));
     assert.strictEqual(JSON.stringify(env.games), snap);
 });
+
+// ---------------------------------------------------------------- nombres pegados
+
+test('equipos: "Shine Pepe" (sin separador) se parte en dos jugadores; un gt real con espacio no', async () => {
+    const { run } = setup();
+    const gts = r => [...r.equipo_a, ...r.equipo_b].map(j => j.gt).sort();
+    const r = await run('equipos', { jugadores: ['Shine Pepe', 'Luna', 'Toro', 'Rayo', 'Neo', 'Zeta', 'Kilo'] }, 'Luna');
+    assert.ok(!r.error, JSON.stringify(r));
+    assert.deepStrictEqual(gts(r), ['Kilo', 'Luna', 'Neo', 'Pepe', 'Rayo', 'Shine', 'Toro', 'Zeta']);
+    // "El Gordo" existe tal cual: no se parte en "El" + "Gordo".
+    const g = await run('equipos', { jugadores: ['El Gordo', 'Shine', 'Pepe', 'Luna'] }, 'Luna');
+    assert.deepStrictEqual(gts(g), ['El Gordo', 'Luna', 'Pepe', 'Shine']);
+    // Por apodo también: "chato pelon" -> Pepe + Toro.
+    const ap = await run('equipos', { jugadores: ['chato pelon', 'Shine', 'Luna'] }, 'Luna');
+    assert.deepStrictEqual(gts(ap), ['Luna', 'Pepe', 'Shine', 'Toro']);
+    // Algo que no son jugadores sigue siendo "no encontrado".
+    const no = await run('equipos', { jugadores: ['Qwxz Vbnq', 'Pepe', 'Luna', 'Toro'] }, 'Luna');
+    assert.strictEqual(no.error, 'jugadores_no_encontrados');
+});
+
+test('simular: los nombres pegados también se parten', async () => {
+    const { run } = setup();
+    const r = await run('simular', { equipo_a: ['Shine Pepe', 'Luna Toro'], equipo_b: ['Rayo Neo', 'Zeta', 'Kilo'], periodo: 'todo' }, 'Luna');
+    assert.ok(!r.error, JSON.stringify(r));
+    assert.deepStrictEqual(r.equipo_a.map(j => j.gt).sort(), ['Luna', 'Pepe', 'Shine', 'Toro']);
+});
