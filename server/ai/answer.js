@@ -6,13 +6,15 @@
  *    con tool_choice "none" para forzar la respuesta final;
  *  - máximo MAX_CALLS_PER_ROUND herramientas por ronda;
  *  - un solo AbortController con plazo total para toda la pregunta.
- * Sin memoria entre preguntas: cada una empieza de cero.
+ * Sin memoria del chat entre preguntas. Lo único que se arrastra (en proceso)
+ * son las últimas respuestas del propio bot, para pedirle que no se repita.
  */
 
 'use strict';
 
 const { TOOL_DEFS } = require('./tools');
 const { buildInstructions, buildUserTurn } = require('./prompt');
+const { rollStyle, createRecent } = require('./variety');
 
 const MAX_TOOL_ROUNDS = 2;
 const MAX_CALLS_PER_ROUND = 4;
@@ -47,8 +49,11 @@ function extractText(output) {
  * @param {{run: function}} deps.tools - ver tools.js
  * @param {string} deps.outputDir
  * @param {number} [deps.timeoutMs]
+ * @param {() => number} [deps.rng] - azar de la tirada de estilo (inyectable en pruebas)
  */
-function createAnswerer({ client, tools, outputDir, timeoutMs = TOTAL_TIMEOUT_MS }) {
+function createAnswerer({ client, tools, outputDir, timeoutMs = TOTAL_TIMEOUT_MS, rng = Math.random }) {
+    const recent = createRecent();
+
     /**
      * @param {object} q
      * @param {string} q.question - ya limpia (sanitize.cleanQuestion)
@@ -59,7 +64,7 @@ function createAnswerer({ client, tools, outputDir, timeoutMs = TOTAL_TIMEOUT_MS
      */
     async function answer({ question, senderTag, now = Date.now(), onUsage = () => {} }) {
         const instructions = buildInstructions(outputDir);
-        const input = [{ role: 'user', content: buildUserTurn({ question, senderTag, now }) }];
+        const input = [{ role: 'user', content: buildUserTurn({ question, senderTag, now, style: rollStyle(rng), recent: recent.list() }) }];
         const toolCalls = [];
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -80,7 +85,9 @@ function createAnswerer({ client, tools, outputDir, timeoutMs = TOTAL_TIMEOUT_MS
 
                 const calls = res.output.filter(i => i?.type === 'function_call');
                 if (final || calls.length === 0) {
-                    return { text: extractText(res.output), rounds: round, toolCalls };
+                    const text = extractText(res.output);
+                    recent.add(text);
+                    return { text, rounds: round, toolCalls };
                 }
 
                 // Sin estado en xAI (store:false): se reenvía lo que el modelo
