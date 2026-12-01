@@ -218,7 +218,9 @@ class MessagingPort extends EventEmitter {
     /**
      * @param {string} _chatId
      * @param {string} _text
-     * @param {{mentions?: string[]}} [_opts]
+     * @param {{mentions?: string[], quotedId?: string}} [_opts] - quotedId: id
+     *   (IncomingMessage.id) del mensaje al que se responde citándolo;
+     *   best-effort, un transporte que no sepa citar lo ignora.
      * @returns {Promise<{id: string}>}
      * @throws {SendError}
      */

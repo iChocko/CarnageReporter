@@ -32,6 +32,9 @@ const REDACT_PATHS = [
     'req.headers.cookie',
     'headers["x-api-key"]',
     'headers["x-admin-key"]',
+    // La API key de xAI (server/ai/grokClient.js) viaja como Bearer: si algún
+    // día se loggea un objeto de petición, que no salga.
+    'headers.authorization',
 ];
 
 const logger = pino({

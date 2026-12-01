@@ -99,7 +99,7 @@ class FakePort extends MessagingPort {
         if (!this.isReady()) throw new SendError('FakePort no está listo', 'not_ready');
         if (!chatId || !text) throw new SendError('sendText requiere chatId y text', 'permanent');
         const id = `fake-${nextId++}`;
-        this.sent.push({ kind: 'text', chatId, text, mentions: opts.mentions || [], id });
+        this.sent.push({ kind: 'text', chatId, text, mentions: opts.mentions || [], quotedId: opts.quotedId || null, id });
         return { id };
     }
 

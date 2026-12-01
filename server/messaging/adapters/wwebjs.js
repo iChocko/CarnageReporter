@@ -526,7 +526,12 @@ class WwebjsPort extends MessagingPort {
         if (!chatId || !text) throw new SendError('sendText requiere chatId y text', 'permanent');
         if (this.readOnly) throw new SendError('WhatsApp en modo solo-lectura', 'read_only');
         if (!this.isReady()) throw new SendError('WhatsApp no está listo', 'not_ready');
-        const ok = await this.sendMessage(text, chatId, opts.mentions ? { mentions: opts.mentions } : undefined);
+        // quotedId -> quotedMessageId: la respuesta sale como "respuesta a"
+        // ese mensaje (lo usa el bot de IA para contestar citando la pregunta).
+        const options = {};
+        if (opts.mentions) options.mentions = opts.mentions;
+        if (opts.quotedId) options.quotedMessageId = opts.quotedId;
+        const ok = await this.sendMessage(text, chatId, Object.keys(options).length ? options : undefined);
         if (!ok) throw new SendError('No se pudo enviar el mensaje', 'transient');
         return { id: `sent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` };
     }

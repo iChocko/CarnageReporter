@@ -17,6 +17,7 @@ const { createRondasHandler } = require('./rondas');
 const { createMarcadorHandler } = require('./marcador');
 const { createComandosHandler } = require('./comandos');
 const { createTorneoHandler } = require('./torneo');
+const { registerAi } = require('../ai');
 
 /**
  * @param {import('../messaging/port').MessagingPort} whatsapp
@@ -62,6 +63,10 @@ function registerAll(whatsapp, ctx) {
     // Comando del grupo: !comandos (alias !ayuda) -> lista de comandos
     whatsapp.registerCommand('!comandos', createComandosHandler(ctx));
     whatsapp.registerCommand('!ayuda', createComandosHandler(ctx));
+
+    // Bot de IA del grupo 4v4 (mención al bot o !ia). No-op con AI_MODE=off
+    // (default) y nunca lanza: si falla, los comandos de arriba siguen igual.
+    registerAi(whatsapp, ctx);
 }
 
 module.exports = { registerAll };

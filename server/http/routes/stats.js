@@ -8,7 +8,8 @@
 const express = require('express');
 const { asyncHandler } = require('../errors');
 const { FORMATS } = require('../../utils/format');
-const { computeRecords, computeH2H, computePlayerProfile, aggregatePlayers, computeSlayerScore } = require('../../utils/records');
+const { computeH2H, computePlayerProfile, aggregatePlayers } = require('../../utils/records');
+const { buildLeaderboard } = require('../../utils/leaderboard');
 const { currentOrLastSession, summarizeSession, RONDA_MXN } = require('../../utils/sessions');
 const { computeSaldos, getLastCorteTs } = require('../../utils/saldos');
 const { getResetTs } = require('../../utils/rondasReset');
@@ -112,67 +113,9 @@ function createStatsRouter(ctx) {
         const MIN_GAMES = clampInt(req.query.minGames ?? ctx.config.LEADERBOARD_MIN_GAMES, 5, 0, 1000);
         const limit = clampInt(req.query.limit, 20, 1, 100);
 
-        // Agregar jugadores y récord V-D-E desde las partidas del formato pedido
+        // Misma fuente que las herramientas del bot de IA (utils/leaderboard.js)
         const allGames = await ctx.gamesCache.getAllValidGamesWithPlayers(reqFormat(req));
-        const data = aggregatePlayers(allGames);
-        const records = computeRecords(allGames);
-
-        // Calcular métricas MLG para cada jugador
-        const mlgLeaderboard = data.map(player => {
-            const kda = player.total_deaths > 0
-                ? ((player.total_kills + player.total_assists) / player.total_deaths)
-                : (player.total_kills + player.total_assists);
-
-            const gamesPlayed = player.total_games || 1;
-            const efficiency = (player.total_kills / gamesPlayed) - (player.total_deaths / gamesPlayed);
-            const bestSpree = player.best_spree || 0;
-
-            // Slayer Score 0-100 (misma fórmula que usa el armador de equipos)
-            const slayerScore = computeSlayerScore(player);
-
-            // Tier por Slayer Score; con pocas partidas aún no compite (Placement)
-            const isPlacement = (player.total_games || 0) < MIN_GAMES;
-            let tier, tierColor;
-            if (isPlacement) {
-                tier = 'Placement';
-                tierColor = '#7d8fa0'; // Gris
-            } else if (slayerScore >= 75) {
-                tier = 'Pro';
-                tierColor = '#FFD700'; // Gold
-            } else if (slayerScore >= 60) {
-                tier = 'Semi-Pro';
-                tierColor = '#C0C0C0'; // Silver
-            } else if (slayerScore >= 45) {
-                tier = 'Competitive';
-                tierColor = '#CD7F32'; // Bronze
-            } else {
-                tier = 'Amateur';
-                tierColor = '#94a3b8';
-            }
-
-            const record = records.get(player.gamertag) || { wins: 0, losses: 0, draws: 0 };
-
-            return {
-                ...player,
-                kda: Math.round(kda * 100) / 100,
-                efficiency: Math.round(efficiency * 10) / 10,
-                avg_spree: bestSpree,
-                slayer_score: Math.round(slayerScore * 10) / 10,
-                tier,
-                tier_color: tierColor,
-                is_placement: isPlacement,
-                wins: record.wins,
-                losses: record.losses,
-                draws: record.draws
-            };
-        });
-
-        // Placement al final; el resto por Slayer Score
-        mlgLeaderboard.sort((a, b) =>
-            (a.is_placement === b.is_placement)
-                ? b.slayer_score - a.slayer_score
-                : (a.is_placement ? 1 : -1)
-        );
+        const mlgLeaderboard = buildLeaderboard(allGames, { minGames: MIN_GAMES });
 
         res.json(mlgLeaderboard.slice(0, limit));
     }));

@@ -79,6 +79,25 @@ function loadConfig(env = process.env) {
         // Intentos antes de marcar una fila como 'dead' (backoff exponencial
         // 5s·2^intentos, tope 15 min).
         OUTBOX_MAX_ATTEMPTS: Number(env.OUTBOX_MAX_ATTEMPTS) > 0 ? Number(env.OUTBOX_MAX_ATTEMPTS) : 8,
+        // Bot de IA del grupo 4v4 (server/ai/). Apagado por default: cada
+        // pregunta cuesta dinero real (xAI), así que se prende a propósito.
+        // Sin XAI_API_KEY, 'admin'/'on' se degradan solos a 'shadow'.
+        XAI_API_KEY: env.XAI_API_KEY || '',
+        // 'off' | 'shadow' (filtra y loggea, nunca llama al modelo ni envía)
+        // | 'admin' (solo responde a admins) | 'on'. Cualquier otro valor = 'off'.
+        AI_MODE: ['off', 'shadow', 'admin', 'on'].includes(String(env.AI_MODE || '').toLowerCase())
+            ? String(env.AI_MODE).toLowerCase() : 'off',
+        AI_MODEL: env.AI_MODEL || 'grok-4.7',
+        // Preguntas por persona dentro de una ventana móvil de N horas.
+        AI_USER_LIMIT: Number(env.AI_USER_LIMIT) > 0 ? Number(env.AI_USER_LIMIT) : 5,
+        AI_USER_WINDOW_H: Number(env.AI_USER_WINDOW_H) > 0 ? Number(env.AI_USER_WINDOW_H) : 3,
+        // Preguntas del grupo por día calendario (hora CDMX).
+        AI_GROUP_DAILY: Number(env.AI_GROUP_DAILY) > 0 ? Number(env.AI_GROUP_DAILY) : 40,
+        // Topes de gasto en USD; al llegar, el bot avisa una vez y se calla.
+        AI_BUDGET_USD_DAY: Number(env.AI_BUDGET_USD_DAY) > 0 ? Number(env.AI_BUDGET_USD_DAY) : 0.6,
+        AI_BUDGET_USD_MONTH: Number(env.AI_BUDGET_USD_MONTH) > 0 ? Number(env.AI_BUDGET_USD_MONTH) : 10,
+        // '' = no se manda el campo (el modelo usa su default); si no, p.ej. 'low'.
+        AI_REASONING_EFFORT: env.AI_REASONING_EFFORT || '',
     });
 }
 
