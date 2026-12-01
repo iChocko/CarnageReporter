@@ -137,7 +137,7 @@ const TOOL_DEFS = [
         description: 'Perfil: récord, K/D, Slayer, rachas, mapas, duplas, últimas partidas.',
         parameters: {
             type: 'object',
-            properties: { gamertag: GT, ...P_PERIODO },
+            properties: { gamertag: GT, ultimas: { type: 'integer', description: 'Solo sus últimas N partidas (1-100).' }, ...P_PERIODO },
             required: ['gamertag'],
         },
     },
@@ -447,9 +447,17 @@ function createToolRunner(ctx, { now = Date.now } = {}) {
         const f = applyFilters(a, idx);
         if (f.error) return f;
         const T = tagger(idx);
-        const { games } = f;
+        let { games } = f;
+        // "sus últimas 20 partidas": se recorta DESPUÉS de los demás filtros a
+        // las N más recientes en las que jugó (los juegos vienen reciente -> antiguo).
+        const ultimas = Number.isInteger(a.ultimas) ? Math.min(Math.max(a.ultimas, 1), 100) : null;
+        if (ultimas) {
+            games = games.filter(g => (g.players || []).some(p => lower(p.gamertag) === lower(r.tag))).slice(0, ultimas);
+            f.meta.periodo = `sus últimas ${games.length} partidas` + (f.meta.periodo && !/todo/.test(f.meta.periodo) ? ` (${f.meta.periodo})` : '');
+            f.meta.partidas_en_periodo = games.length;
+        }
         const profile = computePlayerProfile(games, r.tag);
-        if (!profile) return { gt: T.tag(r.tag), ...flags(r), ...f.meta, error: 'sin_partidas_en_el_periodo', apodos: T.apodos() };
+        if (!profile) return { gt: T.tag(r.tag), ...flags(r), ...f.meta, pj: 0, no_jugo_en_este_periodo: true, apodos: T.apodos() };
 
         const ranked = idx.board.filter(p => !p.is_placement && idx.visible.has(lower(p.gamertag)));
         const pos = r.conocido === false ? -1 : ranked.findIndex(p => lower(p.gamertag) === lower(r.tag));

@@ -556,7 +556,7 @@ test('jugador: periodo acota las partidas; un periodo sin partidas del jugador -
     assert.strictEqual(sesion.pj, 3);
     assert.strictEqual(sesion.periodo, 'última sesión');
     const sinPartidas = await t.run('jugador', { gamertag: 'Gordo', periodo: 'ultima_sesion' });
-    assert.deepStrictEqual(sinPartidas, { gt: 'Gordo', periodo: 'última sesión', partidas_en_periodo: 3, error: 'sin_partidas_en_el_periodo' });
+    assert.deepStrictEqual(sinPartidas, { gt: 'Gordo', periodo: 'última sesión', partidas_en_periodo: 3, pj: 0, no_jugo_en_este_periodo: true });
     assert.strictEqual((await t.run('jugador', { gamertag: 'Shine', periodo: 'siglo' })).periodo, 'todo');
 });
 
@@ -1337,4 +1337,15 @@ test('partidas: destacados (resumen) con cualquier periodo acotado, solo conocid
         assert.strictEqual(r.resumen.mejores[0].gt, 'Zeuz Zee', 'mayor diferencia kills-muertes');
         assert.ok(!JSON.stringify(r.resumen).includes('random'));
     }
+});
+
+test('jugador: ultimas N recorta a sus N partidas más recientes y lo dice en periodo', async () => {
+    const t = setup();
+    const todo = await t.run('jugador', { gamertag: 'Pepe' });
+    const r = await t.run('jugador', { gamertag: 'Pepe', ultimas: 2 });
+    assert.strictEqual(r.pj, 2);
+    assert.match(r.periodo, /últimas 2 partidas/);
+    assert.ok(todo.pj >= 2);
+    const raro = await t.run('jugador', { gamertag: 'Pepe', ultimas: 9999 });
+    assert.strictEqual(raro.pj, todo.pj);
 });
