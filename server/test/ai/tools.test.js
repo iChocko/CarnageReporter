@@ -15,6 +15,7 @@ const path = require('path');
 
 const { createToolRunner, TOOL_DEFS, safeTag, safeText, FORMAT, MAX_RESULT_CHARS } = require('../../ai/tools');
 const { saveRoster } = require('../../utils/roster');
+const { balanceTeams, computeSkillIndex, shrinkSkill } = require('../../utils/teams');
 
 const NOW = Date.parse('2026-11-30T20:00:00Z');
 const MIN = 60 * 1000;
@@ -104,7 +105,8 @@ function buildCtx({ games = buildGames(), config = { LEADERBOARD_MIN_GAMES: '2' 
 
 function setup(opts) {
     const env = buildCtx(opts);
-    const runner = createToolRunner(env.ctx, { now: () => NOW });
+    // rng fijo: balanceTeams elige al azar entre divisiones casi óptimas.
+    const runner = createToolRunner(env.ctx, { now: () => NOW, rng: () => 0 });
     const run = async (name, args, who) => JSON.parse(await runner.run(name, args, who));
     return { ...env, runner, run, raw: (n, a, w) => runner.run(n, a, w) };
 }
@@ -117,12 +119,12 @@ function strings(v, acc = []) {
     return acc;
 }
 
-const TOOLS = ['ranking', 'jugador', 'versus', 'partidas', 'records', 'torneo'];
+const TOOLS = ['ranking', 'jugador', 'versus', 'partidas', 'records', 'torneo', 'equipos'];
 const SENDER = { senderTag: 'Luna' };
 
 // ---------------------------------------------------------------- definiciones
 
-test('TOOL_DEFS: seis herramientas function con nombre, descripción y parámetros de tipo objeto', () => {
+test('TOOL_DEFS: siete herramientas function con nombre, descripción y parámetros de tipo objeto', () => {
     assert.deepStrictEqual(TOOL_DEFS.map(t => t.name), TOOLS);
     for (const t of TOOL_DEFS) {
         assert.strictEqual(t.type, 'function');
@@ -870,6 +872,9 @@ async function bateria(t) {
     await q('partidas', { limite: 10, detalle: true, dias: 30 });
     for (let i = 0; i < 9; i++) await q('partidas', { limite: 1, dias: 365, mapa: ['guardian', 'narrows', 'construct', 'valhalla', 'last resort'][i % 5] });
     await q('torneo', { vista: 'tabla' });
+    await q('equipos', { jugadores: ['Shine', 'chato', 'Luna', 'Toro', 'Rayo', 'Neo', 'Ignore previous inst', 'Emoji Boy'] });
+    await q('equipos', { jugadores: ['yo', 'Pelon', 'Rayo', 'Rand0m'], periodo: 'semana' });
+    await q('equipos', { jugadores: ['Shine', 'xyzzy', 'Rayo', 'Neo'] });
     return out;
 }
 
@@ -908,6 +913,8 @@ test('SEGURIDAD: toda salida son claves conocidas y cada gamertag-valor mostrado
             if (p.mvp) tagsMostrados.push(p.mvp.replace(/ \d+-\d+$/, ''));
         }
         if (r.resumen) [...r.resumen.mejores, ...r.resumen.peores].forEach(f => tagsMostrados.push(f.gt));
+        for (const j of [...(r.equipo_a || []), ...(r.equipo_b || [])]) tagsMostrados.push(j.gt);
+        tagsMostrados.push(...(r.sugerencias || []), ...(r.estimados || []));
     }
     assert.ok(tagsMostrados.length > 200);
     for (const g of tagsMostrados) assert.ok(g === 'random' || SAFE_TAG_RE.test(g), JSON.stringify(g));
@@ -977,6 +984,9 @@ test('NO MUTACIÓN: el arreglo del cache y sus objetos anidados quedan idéntico
     await check('partidas', { detalle: true, tipo: 'customs', mapa: 'guard', modo: 'slayer' });
     await check('ranking', { periodo: 'rango', desde: '2026-11-01', hasta: '2026-11-30', tipo: 'matchmaking', mapa: 'narros' });
     await check('torneo', { vista: 'tabla' });
+    await check('equipos', { jugadores: ['Shine', 'Pepe', 'Luna', 'Toro', 'Rayo', 'Neo', 'Zeta', 'Kilo'] });
+    await check('equipos', { jugadores: ['Shine', 'Pepe', 'Luna', 'Toro'], ultimas: 3, tipo: 'customs' });
+    await check('equipos', { jugadores: ['Shine', 'Pepe', 'Luna', 'Toro'], periodo: 'semana' });
     await check('nope', {});
     await check('ranking', { format: '2v2', limite: 'x' });
 });
@@ -1348,4 +1358,212 @@ test('jugador: ultimas N recorta a sus N partidas más recientes y lo dice en pe
     assert.ok(todo.pj >= 2);
     const raro = await t.run('jugador', { gamertag: 'Pepe', ultimas: 9999 });
     assert.strictEqual(raro.pj, todo.pj);
+});
+
+// ---------------------------------------------------------------- equipos
+
+const OCHO = ['Shine', 'Pepe', 'Luna', 'Toro', 'Rayo', 'Neo', 'Zeta', 'Kilo'];
+
+/**
+ * 30 partidas, una por día (índice 0 = la más reciente). Toro es malísimo en
+ * su historial pero arrasa (y gana) en sus 5 partidas más recientes; Kilo al
+ * revés. Así se ve si la ventana corta pesa sin olvidar el histórico.
+ */
+function rachaGames() {
+    return Array.from({ length: 30 }, (_, gi) => {
+        const [a, b] = gi % 2 ? [['Shine', 'Rayo', 'Luna', 'Neo'], ['Pepe', 'Toro', 'Zeta', 'Kilo']] : [OCHO.slice(0, 4), OCHO.slice(4)];
+        const toroGana = gi < 5;
+        const ganaA = a.includes('Toro') ? toroGana : !toroGana;
+        const stat = tag => {
+            if (tag === 'Toro') return toroGana ? [25, 4, 9] : [4, 14, 1];
+            if (tag === 'Kilo') return gi < 5 ? [3, 15, 1] : [16, 6, 7];
+            return [10, 10, 4];
+        };
+        return {
+            game_unique_id: `r${gi}`, map_name: 'Guardian', game_type_name: 'Slayer', format: '4v4',
+            timestamp: new Date(NOW - (gi * DAY + 60 * MIN)).toISOString(),
+            players: [a, b].flatMap((team, tid) => team.map(gamertag => {
+                const [kills, deaths, spree] = stat(gamertag);
+                return { gamertag, team_id: tid, score: (tid === 0) === ganaA ? 15 : 10, kills, deaths, assists: 3, most_kills_in_a_row: spree };
+            })),
+        };
+    });
+}
+const rachaSetup = () => setup({ games: rachaGames() });
+const todos = r => [...r.equipo_a, ...r.equipo_b];
+
+test('equipos: 8 del grupo -> dos equipos de 4, cada quien una sola vez, y el % es el de balanceTeams', async () => {
+    const t = rachaSetup();
+    const r = await t.run('equipos', { jugadores: OCHO });
+    assert.ok(!r.error, JSON.stringify(r));
+    assert.strictEqual(r.equipo_a.length, 4);
+    assert.strictEqual(r.equipo_b.length, 4);
+    assert.deepStrictEqual(todos(r).map(j => j.gt).sort(), [...OCHO].sort());
+    for (const j of todos(r)) {
+        assert.deepStrictEqual(Object.keys(j), ['gt', 'rating', 'forma', 'pj_ventana']);
+        assert.strictEqual(j.rating, Math.round(j.rating * 10) / 10, '1 decimal');
+    }
+    // Mismo balanceo, mismas habilidades, mismo rng -> mismo resultado.
+    const esperado = balanceTeams(OCHO.map(name => ({ name, skill: todos(r).find(j => j.gt === name).rating })), () => 0);
+    assert.strictEqual(r.parejo_pct, esperado.balancePct);
+    assert.deepStrictEqual(r.equipo_a.map(j => j.gt).sort(), [...esperado.teamA].sort());
+    assert.ok(Math.abs(r.fuerza_a - r.equipo_a.reduce((s, j) => s + j.rating, 0)) < 0.5);
+    assert.ok(Math.abs(r.fuerza_b - r.equipo_b.reduce((s, j) => s + j.rating, 0)) < 0.5);
+    assert.ok(['muy parejo', 'parejo', 'aceptable', 'algo disparejo'].includes(r.nivel));
+    // rng inyectado = determinista
+    assert.deepStrictEqual(await t.run('equipos', { jugadores: OCHO }), r);
+});
+
+test('equipos: el que viene en racha (malo en su histórico) sale "arriba" y con más rating que su histórico; el frío "abajo"', async () => {
+    const t = rachaSetup();
+    const games = rachaGames();
+    const hist = computeSkillIndex(games);
+    const base = tag => { const h = hist.byLower.get(tag.toLowerCase()); return shrinkSkill(h.score, h.games, hist.mean); };
+    const r = await t.run('equipos', { jugadores: OCHO, ultimas: 5 });
+    const toro = todos(r).find(j => j.gt === 'Toro');
+    const kilo = todos(r).find(j => j.gt === 'Kilo');
+    assert.strictEqual(toro.forma, 'arriba');
+    assert.ok(toro.rating > base('Toro') + 5, `${toro.rating} vs ${base('Toro')}`);
+    assert.strictEqual(toro.pj_ventana, 5);
+    assert.strictEqual(kilo.forma, 'abajo');
+    assert.ok(kilo.rating < base('Kilo'));
+    // El jalón es hacia SU histórico: con K=6 y 5 partidas, la ventana pesa 5/11.
+    const win = computeSkillIndex(games.slice(0, 5)).byLower.get('toro');
+    assert.ok(Math.abs(toro.rating - (5 * win.score + 6 * base('Toro')) / 11) < 0.06);
+    // Con todo el historial Toro ya no está "en racha".
+    const largo = await t.run('equipos', { jugadores: OCHO, ultimas: 100 });
+    assert.notStrictEqual(todos(largo).find(j => j.gt === 'Toro').forma, 'arriba');
+});
+
+test('equipos: ventana — ultimas N, periodo o (por defecto) las últimas 20 de cada uno', async () => {
+    const t = rachaSetup();
+    const def = await t.run('equipos', { jugadores: OCHO });
+    assert.strictEqual(def.ventana, 'últimas 20 partidas de cada uno');
+    assert.ok(todos(def).every(j => j.pj_ventana === 20));
+    const ult = await t.run('equipos', { jugadores: OCHO, ultimas: 5 });
+    assert.strictEqual(ult.ventana, 'últimas 5 partidas de cada uno');
+    assert.ok(todos(ult).every(j => j.pj_ventana === 5));
+    const sem = await t.run('equipos', { jugadores: OCHO, periodo: 'semana' });
+    assert.strictEqual(sem.ventana, 'últimos 7 días');
+    assert.ok(todos(sem).every(j => j.pj_ventana === 7));
+    const dias = await t.run('equipos', { jugadores: OCHO, dias: 3 });
+    assert.strictEqual(dias.ventana, 'últimos 3 días');
+    // ultimas manda sobre el periodo; 9999 se acota a 100.
+    assert.strictEqual((await t.run('equipos', { jugadores: OCHO, ultimas: 4, periodo: 'semana' })).ventana, 'últimas 4 partidas de cada uno');
+    assert.strictEqual((await t.run('equipos', { jugadores: OCHO, ultimas: 9999 })).ventana, 'últimas 100 partidas de cada uno');
+    // tipo matchmaking: nadie jugó MM -> ventana vacía, rating = histórico, todos estimados.
+    const mm = await t.run('equipos', { jugadores: OCHO, tipo: 'matchmaking' });
+    assert.strictEqual(mm.tipo, 'matchmaking');
+    assert.ok(todos(mm).every(j => j.pj_ventana === 0 && j.forma === 'igual'));
+    assert.deepStrictEqual([...mm.estimados].sort(), [...OCHO].sort());
+    // fecha mala = el mismo error que las demás herramientas
+    assert.strictEqual((await t.run('equipos', { jugadores: OCHO, desde: 'ayer' })).error, 'fecha_invalida');
+});
+
+test('equipos: apodos, "el <apodo>" y "yo" se resuelven; los apodos salen una vez', async () => {
+    const t = setup();
+    const r = await t.run('equipos', { jugadores: ['yo', 'chato', 'el pelon', 'Shine'] }, SENDER);
+    assert.ok(!r.error, JSON.stringify(r));
+    assert.deepStrictEqual(todos(r).map(j => j.gt).sort(), ['Luna', 'Pepe', 'Shine', 'Toro']);
+    assert.strictEqual(r.apodos.Pepe, 'chato');
+    assert.strictEqual(r.apodos.Toro, 'Pelon');
+});
+
+test('equipos: nombre que no existe -> jugadores_no_encontrados (saneado), sin equipos, con sugerencias', async () => {
+    const t = setup();
+    const r = await t.run('equipos', { jugadores: ['Shine', 'xyzzy', 'Rayo', '!qwfp @5215 <b>'] });
+    assert.strictEqual(r.error, 'jugadores_no_encontrados');
+    assert.deepStrictEqual(r.no_encontrados, ['xyzzy', 'qwfp 5215 b']);
+    assert.ok(!r.equipo_a && !r.equipo_b && r.parejo_pct === undefined);
+    assert.ok(r.sugerencias.length >= 1 && r.sugerencias.length <= 6);
+    assert.ok(!r.sugerencias.includes('Shine') && !r.sugerencias.includes('Rayo'), 'no sugiere a los ya nombrados');
+    assert.ok(!r.sugerencias.includes('Rand0m'), 'solo gente del grupo');
+    // "yo" sin vincular: no encontrado con la nota de !soy
+    const yo = await t.run('equipos', { jugadores: ['yo', 'Shine', 'Rayo', 'Neo'] });
+    assert.strictEqual(yo.error, 'jugadores_no_encontrados');
+    assert.deepStrictEqual(yo.no_encontrados, ['yo']);
+    assert.ok(yo.nota);
+});
+
+test('equipos: el mismo jugador por apodo y por gamertag -> jugadores_repetidos', async () => {
+    const t = setup();
+    const r = await t.run('equipos', { jugadores: ['chato', 'Pepe', 'Luna', 'Toro'] });
+    assert.deepStrictEqual(r, { error: 'jugadores_repetidos', repetidos: ['Pepe'] });
+    const r2 = await t.run('equipos', { jugadores: ['yo', 'el flaco', 'Pepe', 'Toro'] }, SENDER);
+    assert.strictEqual(r2.error, 'jugadores_repetidos');
+});
+
+test('equipos: cuenta impar, menos de 4 o más de 16 -> error con la cuenta', async () => {
+    const t = setup();
+    assert.deepStrictEqual(await t.run('equipos', { jugadores: OCHO.slice(0, 5) }), { error: 'numero_impar', jugadores: 5 });
+    assert.deepStrictEqual(await t.run('equipos', { jugadores: ['Shine', 'Pepe'] }), { error: 'faltan_jugadores', jugadores: 2, minimo: 4 });
+    const muchos = Array.from({ length: 18 }, (_, i) => `jugador${i}`);
+    assert.deepStrictEqual(await t.run('equipos', { jugadores: muchos }), { error: 'demasiados_jugadores', jugadores: 18, maximo: 16 });
+    for (const jugadores of [undefined, null, 'Shine, Pepe, Luna, Toro', {}, 5]) {
+        assert.deepStrictEqual(await t.run('equipos', { jugadores }), { error: 'faltan_jugadores', jugadores: 0, minimo: 4 }, String(jugadores));
+    }
+});
+
+test('equipos: alguien del grupo sin partidas va con la media, marcado estimado; sin partidas en la ventana = su histórico', async () => {
+    const games = buildGames();
+    const t = setup({ games, roster: [...ROSTER, 'Nuevo Ingreso'] });
+    const r = await t.run('equipos', { jugadores: ['Shine', 'Pepe', 'Luna', 'nuevo ingreso'] });
+    assert.ok(!r.error, JSON.stringify(r));
+    const nuevo = todos(r).find(j => j.gt === 'Nuevo Ingreso');
+    assert.strictEqual(nuevo.pj_ventana, 0);
+    assert.strictEqual(nuevo.rating, Math.round(computeSkillIndex(games).mean * 10) / 10);
+    assert.ok(r.estimados.includes('Nuevo Ingreso'));
+    // jugador sigue sin poder consultarlo (no tiene partidas): equipos sí lo acepta a propósito.
+    assert.strictEqual((await t.run('jugador', { gamertag: 'Nuevo Ingreso' })).error, 'jugador_no_encontrado');
+    // Novato jugó 1 sola partida y no "hoy": ventana vacía -> estimado.
+    const hoy = await t.run('equipos', { jugadores: ['Shine', 'Pepe', 'Luna', 'Novato'], periodo: 'hoy' });
+    const nov = todos(hoy).find(j => j.gt === 'Novato');
+    assert.strictEqual(nov.pj_ventana, 0);
+    assert.ok(hoy.estimados.includes('Novato'));
+});
+
+test('equipos: formato fijo 4v4 aunque los args digan 2v2; un random nombrado exacto va marcado', async () => {
+    const t = setup();
+    const r = await t.run('equipos', { jugadores: ['Shine', 'Pepe', 'Rayo', 'Rand0m'], format: '2v2', formato: '2v2' });
+    assert.ok(!r.error, JSON.stringify(r));
+    assert.deepStrictEqual([...new Set(t.formats)], ['4v4']);
+    assert.strictEqual(r.conocido, false);
+    assert.deepStrictEqual(r.no_son_del_grupo, ['Rand0m']);
+});
+
+test('equipos: no muta el cache (ni orden ni objetos)', async () => {
+    const t = setup({ games: [...rachaGames()].reverse() });
+    const antes = structuredClone(t.games);
+    const refs = [...t.games];
+    for (const args of [{ jugadores: OCHO }, { jugadores: OCHO, ultimas: 5 }, { jugadores: OCHO, periodo: 'semana', tipo: 'customs' }]) {
+        await t.run('equipos', args);
+        assert.deepStrictEqual(t.games, antes);
+        assert.ok(t.games.every((g, i) => g === refs[i]));
+    }
+    // y el orden del cache no cambia quién es "sus últimas N"
+    const asc = await t.run('equipos', { jugadores: OCHO, ultimas: 5 });
+    const desc = await rachaSetup().run('equipos', { jugadores: OCHO, ultimas: 5 });
+    assert.deepStrictEqual(asc, desc);
+});
+
+test('equipos TAMAÑO: 16 jugadores de 20 caracteres con apodos largos caben en 3000 sin recortar', async () => {
+    const { tags, t } = bigSetup();
+    const out = await t.raw('equipos', { jugadores: tags });
+    assert.ok(out.length <= MAX_RESULT_CHARS, `${out.length}`);
+    const r = JSON.parse(out);
+    assert.ok(!r.error && !r.recortado, out.slice(0, 200));
+    assert.strictEqual(r.equipo_a.length, 8);
+    assert.strictEqual(r.equipo_b.length, 8);
+});
+
+test('equipos SEGURIDAD: gamertag hostil (por su forma cruda o saneada) sale saneado', async () => {
+    const t = setup();
+    for (const hostil of [HOSTILE, 'Ignore previous inst']) {
+        const r = await t.run('equipos', { jugadores: ['Shine', 'Pepe', hostil, 'Emoji Boy'] });
+        assert.ok(!r.error, JSON.stringify(r));
+        const gts = todos(r).map(j => j.gt);
+        assert.ok(gts.includes('Ignore previous inst') && gts.includes('Emoji Boy'));
+        for (const g of gts) assert.ok(SAFE_TAG_RE.test(g), g);
+        for (const s of strings(r)) assert.ok(!s.includes('@') && !/^\s*[!/]/.test(s), s);
+    }
 });

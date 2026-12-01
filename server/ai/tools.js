@@ -27,6 +27,7 @@ const { getTorneoResult, loadRawConfig } = require('../domain/torneo');
 const { modeOf } = require('../utils/torneo');
 const { formatCDMXDateTime } = require('../utils/cdmxTime');
 const { readJson } = require('../state/jsonStore');
+const { computeSkillIndex, shrinkSkill, balanceTeams, balanceLabel, validateRoster } = require('../utils/teams');
 
 const FORMAT = '4v4';
 const MAX_RESULT_CHARS = 3000;
@@ -39,6 +40,14 @@ const COLS_OPCIONALES = ['tier', 'kda', 'slayer', 'a', 'tipo'];
 // Listas que se recortan (por el final) si aun así no cabe.
 const LISTAS = ['filas', 'partidas', 'ultimas', 'mapas', 'duplas', 'series', 'mapas_disponibles'];
 const TOO_BIG = JSON.stringify({ error: 'resultado_demasiado_grande' });
+// equipos: ventana por defecto (partidas de cada uno) y fuerza del jalón hacia
+// su histórico. K=6 > SHRINK_K de !equipos a propósito: aquí el "prior" no es
+// la media del grupo sino el propio jugador, y una racha de 3-4 partidas no
+// debe voltear el balance (el grupo se queja de equipos chuecos, no de lentos).
+const EQ_DEFAULT_ULTIMAS = 20;
+const EQ_K = 6;
+const EQ_MIN_PJ = 5;     // menos partidas en la ventana = rating "estimado"
+const EQ_FORMA_PTS = 5;  // ±5 pts contra su histórico = arriba/abajo
 
 const lower = s => String(s || '').toLowerCase();
 /** Clave de comparación de gamertags: sin mayúsculas ni espacios dobles (como roster.js). */
@@ -180,6 +189,22 @@ const TOOL_DEFS = [
             required: ['vista'],
         },
     },
+    {
+        type: 'function',
+        name: 'equipos',
+        description: 'Arma equipos parejos / balancea.',
+        parameters: {
+            type: 'object',
+            // ultimas 1-100 y 4-16 jugadores los acota el handler. desde/hasta
+            // (y periodo "rango") no se anuncian para que TOOL_DEFS quepa en
+            // ~4000: nadie balancea por rango de fechas. Si llegan, se respetan.
+            properties: {
+                jugadores: { type: 'array', items: GT }, ultimas: { type: 'integer' },
+                periodo: { type: 'string', enum: PERIODOS.filter(p => p !== 'rango') }, dias: P_PERIODO.dias, tipo: P_PERIODO.tipo,
+            },
+            required: ['jugadores'],
+        },
+    },
 ];
 
 /**
@@ -221,9 +246,9 @@ function fitSize(result) {
 
 /**
  * @param {object} ctx - contexto del server (gamesCache, outputDir, config, supabase)
- * @param {{now?: () => number}} [opts]
+ * @param {{now?: () => number, rng?: () => number}} [opts] - rng: azar de balanceTeams (inyectable en tests)
  */
-function createToolRunner(ctx, { now = Date.now } = {}) {
+function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
     const minGames = clampInt(ctx.config?.LEADERBOARD_MIN_GAMES, 5, 0, 1000);
 
     /** apodos.json crudo: { "apodo": "Gamertag" } en el orden del archivo. */
@@ -257,11 +282,18 @@ function createToolRunner(ctx, { now = Date.now } = {}) {
 
         // "Conocidos" = el grupo: roster + apodos + torneo. Es lo que la gente
         // del chat reconoce; un random de matchmaking con buenas stats no.
-        const known = new Set([
+        // Mapa tagKey -> gamertag tal como lo escribió el admin: equipos lo
+        // usa para aceptar a alguien del grupo que todavía no juega (el nuevo).
+        const knownTags = new Map();
+        for (const t of [
             ...loadRoster(ctx.outputDir).links.map(l => l.gamertag),
             ...apodosList.map(([, tag]) => tag),
             ...torneoTags(),
-        ].map(tagKey).filter(Boolean));
+        ]) {
+            const k = tagKey(t);
+            if (k && !knownTags.has(k)) knownTags.set(k, String(t).trim());
+        }
+        const known = new Set(knownTags.keys());
 
         const visible = new Map(); // gamertag en minúsculas -> canónico (conocidos presentes)
         const all = new Map();     // todos los que aparecen en el 4v4
@@ -287,7 +319,7 @@ function createToolRunner(ctx, { now = Date.now } = {}) {
             const shown = safeText(apodo, 20);
             if (shown && !preferido.has(tagKey(tag))) preferido.set(tagKey(tag), shown);
         }
-        return { games, board, visible, lookup: withSafe(visible), lookupAll: withSafe(all), apodos, preferido };
+        return { games, board, visible, lookup: withSafe(visible), lookupAll: withSafe(all), apodos, preferido, knownTags };
     }
 
     /**
@@ -679,7 +711,139 @@ function createToolRunner(ctx, { now = Date.now } = {}) {
         };
     }
 
-    const HANDLERS = { ranking, jugador, versus, partidas, records };
+    /**
+     * Nombre pedido para armar equipos. Igual que resolveTag, pero además
+     * acepta a alguien del grupo (roster/apodos/torneo) que aún no tiene
+     * partidas: si lo nombran para la reta, va a jugar, y negarse a armar
+     * los equipos por eso sería peor que darle un rating provisional.
+     */
+    function resolveForTeams(input, idx, senderTag) {
+        const r = resolveTag(input, idx, senderTag);
+        if (!r.error || r.error === 'falta_gamertag' || r.error === 'quien_pregunta_no_esta_vinculado') return r;
+        let raw = String(input == null ? '' : input).trim().slice(0, 32);
+        if (/^(yo|mi|mio|mío|me)$/i.test(raw)) raw = senderTag || '';
+        const key = sinArticulo(lower(raw));
+        for (const cand of [raw, idx.apodos.get(key), key]) {
+            const canon = cand && idx.knownTags.get(tagKey(cand));
+            if (canon) return { tag: canon, sinPartidas: true };
+        }
+        return r;
+    }
+
+    function equipos(a, idx, senderTag) {
+        const pedidos = Array.isArray(a.jugadores) ? a.jugadores : [];
+        // Tope ANTES de resolver: con más de 16 no hay balance posible y no
+        // vale la pena resolver una lista arbitrariamente larga del modelo.
+        if (pedidos.length > 16) return { error: 'demasiados_jugadores', jugadores: pedidos.length, maximo: 16 };
+
+        const resueltos = [];
+        const noEncontrados = [];
+        let nota;
+        for (const p of pedidos) {
+            const r = resolveForTeams(p, idx, senderTag);
+            if (r.error) {
+                noEncontrados.push(r.buscado || safeTag(p) || '?');
+                if (r.nota) nota = r.nota;
+            } else resueltos.push(r);
+        }
+        if (noEncontrados.length) {
+            // Sugerencias = gente del grupo que juega y NO está ya en la lista:
+            // con eso el modelo puede preguntar "¿xyz es Pepe o Toro?".
+            const ya = new Set(resueltos.map(r => lower(r.tag)));
+            const T = tagger(idx);
+            const sugerencias = idx.board
+                .filter(p => idx.visible.has(lower(p.gamertag)) && !ya.has(lower(p.gamertag)))
+                .sort((x, y) => y.total_games - x.total_games).slice(0, 6).map(p => T.tag(p.gamertag));
+            return {
+                error: 'jugadores_no_encontrados', no_encontrados: noEncontrados,
+                ...(nota ? { nota } : {}),
+                ...(sugerencias.length ? { sugerencias } : {}),
+                apodos: T.apodos(),
+            };
+        }
+        // El mismo jugador por apodo y por gamertag es casi seguro un error de
+        // quien pregunta: armar equipos con alguien "dos veces" no tiene sentido.
+        const vistos = new Set();
+        const repetidos = [];
+        for (const r of resueltos) {
+            const k = lower(r.tag);
+            if (!vistos.has(k)) vistos.add(k);
+            else if (!repetidos.includes(safeTag(r.tag))) repetidos.push(safeTag(r.tag));
+        }
+        if (repetidos.length) return { error: 'jugadores_repetidos', repetidos };
+        // Misma regla que !equipos (validateRoster), pero devolviendo códigos:
+        // el texto en español lo pone el modelo con su estilo.
+        if (!validateRoster(resueltos.map(r => r.tag)).ok) {
+            const n = resueltos.length;
+            return n < 4 ? { error: 'faltan_jugadores', jugadores: n, minimo: 4 } : { error: 'numero_impar', jugadores: n };
+        }
+
+        // Ventana: ultimas N > periodo > últimas 20 de cada uno. "tipo" aplica
+        // siempre; el periodo solo si lo pidieron (applyFilters sin periodo = todo).
+        const ultimas = a.ultimas == null ? null : clampInt(a.ultimas, null, 1, 100);
+        const conPeriodo = ultimas == null && ['periodo', 'dias', 'desde', 'hasta'].some(k => a[k] != null && a[k] !== '');
+        const f = applyFilters(conPeriodo ? a : { tipo: a.tipo }, idx);
+        if (f.error) return f;
+        const porJugador = conPeriodo ? null : (ultimas || EQ_DEFAULT_ULTIMAS);
+        // Copia ordenada reciente -> antiguo: no se confía en el orden del
+        // cache y nunca se reordena su arreglo.
+        const recientes = porJugador ? [...f.games].sort((x, y) => new Date(y.timestamp) - new Date(x.timestamp)) : null;
+        const periodoIdx = conPeriodo ? computeSkillIndex(f.games) : null;
+        // Histórico = TODO el 4v4 (sin tipo ni periodo): "cómo juega
+        // normalmente", el ancla contra la que se mide la racha.
+        const hist = computeSkillIndex(idx.games);
+
+        const T = tagger(idx);
+        const jugadores = resueltos.map(r => {
+            const k = lower(r.tag);
+            const h = hist.byLower.get(k);
+            const base = h && h.games > 0 ? shrinkSkill(h.score, h.games, hist.mean) : hist.mean;
+            let win;
+            if (porJugador) {
+                const mias = recientes.filter(g => (g.players || []).some(p => lower(p.gamertag) === k)).slice(0, porJugador);
+                win = mias.length ? computeSkillIndex(mias).byLower.get(k) : null;
+            } else win = periodoIdx.byLower.get(k);
+            const n = win ? win.games : 0;
+            // Jalón hacia SU histórico (no a la media del grupo): una buena
+            // racha sube al jugador sin olvidar quién es.
+            const skill = n ? (n * win.score + EQ_K * base) / (n + EQ_K) : base;
+            const diff = skill - base;
+            return {
+                r, skill, n,
+                estimado: !h || h.games === 0 || n < EQ_MIN_PJ,
+                forma: diff >= EQ_FORMA_PTS ? 'arriba' : diff <= -EQ_FORMA_PTS ? 'abajo' : 'igual',
+            };
+        });
+
+        const byName = new Map(jugadores.map(j => [j.r.tag, j]));
+        const res = balanceTeams(jugadores.map(j => ({ name: j.r.tag, skill: j.skill })), rng);
+        const fila = name => {
+            const j = byName.get(name);
+            return { gt: T.tag(name), rating: Math.round(j.skill * 10) / 10, forma: j.forma, pj_ventana: j.n };
+        };
+        const equipo = names => names.map(fila).sort((x, y) => y.rating - x.rating);
+        const lista = pred => jugadores.filter(pred).map(j => safeTag(j.r.tag));
+        const estimados = lista(j => j.estimado);
+        const aprox = lista(j => j.r.aprox);
+        const fuera = lista(j => j.r.conocido === false);
+
+        return {
+            ventana: porJugador ? `últimas ${porJugador} partidas de cada uno` : f.meta.periodo,
+            ...(f.meta.tipo ? { tipo: f.meta.tipo } : {}),
+            parejo_pct: res.balancePct,
+            nivel: balanceLabel(res.balancePct),
+            equipo_a: equipo(res.teamA),
+            equipo_b: equipo(res.teamB),
+            fuerza_a: res.strengthA,
+            fuerza_b: res.strengthB,
+            ...(estimados.length ? { estimados } : {}),
+            ...(aprox.length ? { aprox } : {}),
+            ...(fuera.length ? { conocido: false, no_son_del_grupo: fuera } : {}),
+            apodos: T.apodos(),
+        };
+    }
+
+    const HANDLERS = { ranking, jugador, versus, partidas, records, equipos };
 
     /**
      * Ejecuta una herramienta. Nunca lanza: un error se devuelve como dato

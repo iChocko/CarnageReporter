@@ -326,5 +326,5 @@ module.exports = {
     balanceTeams, shrinkSkill, parsePlayerList, halfSubsetsWithZero, SHRINK_K,
     computeSkillIndex, resolveRoster, validateRoster, formatTeamsMessage,
     rankPairings, formatPairingsMessage, duoAdjustment, stripMentionTokens,
-    playerDisplay
+    playerDisplay, balanceLabel
 };
