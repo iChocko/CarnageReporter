@@ -127,6 +127,16 @@ services:
     # detiene los cron, destruye la sesión de WhatsApp) antes de que Docker
     # mande SIGKILL; el default de compose es 10s, corto para whatsapp-web.js.
     stop_grace_period: 20s
+    # init (tini) como PID 1: recoge los procesos huérfanos de Chromium que
+    # deja cada reinicio de whatsapp-web.js (sin esto se acumulan zombies).
+    init: true
+    # Topes para que una fuga de Chromium reinicie ESTE contenedor en vez de
+    # dejar sin memoria al resto del VPS.
+    mem_limit: 4g
+    pids_limit: 1024
+    shm_size: 256m
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:${HOST_PORT}:3000"
     env_file:

@@ -1,5 +1,5 @@
 # Build stage for Dashboard
-FROM node:22-slim AS dashboard-build
+FROM node:22-bookworm-slim AS dashboard-build
 WORKDIR /app/dashboard
 COPY dashboard/package*.json ./
 RUN npm ci
@@ -9,7 +9,7 @@ ENV VITE_STRIPE_PUBLISHABLE_KEY=$VITE_STRIPE_PUBLISHABLE_KEY
 RUN npm run build
 
 # Final stage
-FROM node:22-slim
+FROM node:22-bookworm-slim
 WORKDIR /app
 
 # Instalar dependencias para Puppeteer (Chromium) y utilidades
