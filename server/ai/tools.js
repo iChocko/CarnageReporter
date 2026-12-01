@@ -9,8 +9,10 @@
  *    instalación: solo se arma con las columnas que ya trae gamesCache.
  *  - Los gamertags son texto controlado por terceros (el 4v4 incluye
  *    desconocidos de matchmaking y /api/report acepta cualquier nombre):
- *    se reducen a [A-Za-z0-9 _-] y solo se muestran jugadores del roster o
- *    con el mínimo de partidas. Así un gamertag no puede traer instrucciones.
+ *    se reducen a [A-Za-z0-9 _-] y en tablas/listas solo salen por nombre
+ *    los "conocidos" (el grupo: roster + apodos + torneo). Así un gamertag
+ *    no puede traer instrucciones y el bot no presume a un "Los Kendrick"
+ *    que nadie del grupo conoce.
  *  - Nunca se muta el arreglo de partidas: es la referencia del cache.
  */
 
@@ -19,21 +21,35 @@
 const path = require('path');
 const { computeH2H, computePlayerProfile, computeDuoRecords, teamOutcomes } = require('../utils/records');
 const { buildLeaderboard } = require('../utils/leaderboard');
-const { filterByPeriod, computeStreaks, computeMapStats, PERIODOS } = require('../utils/statsExtra');
-const { loadRoster, matchGamertag } = require('../utils/roster');
-const { getTorneoResult } = require('../domain/torneo');
+const { resolvePeriod, computeStreaks, computeMapStats, PERIODOS } = require('../utils/statsExtra');
+const { loadRoster, matchGamertag, levenshtein } = require('../utils/roster');
+const { getTorneoResult, loadRawConfig } = require('../domain/torneo');
+const { modeOf } = require('../utils/torneo');
 const { formatCDMXDateTime } = require('../utils/cdmxTime');
 const { readJson } = require('../state/jsonStore');
 
 const FORMAT = '4v4';
 const MAX_RESULT_CHARS = 3000;
-const METRICAS = ['slayer', 'kd', 'kda', 'kills', 'victorias', 'winrate', 'partidas', 'racha_kills'];
-const MIN_PJ_POR_PERIODO = { mes: 3, semana: 2, ultima_sesion: 1 };
+const METRICAS = ['slayer', 'kd', 'kda', 'kills', 'asistencias', 'muertes', 'kills_por_partida', 'victorias', 'derrotas', 'winrate', 'partidas', 'racha_kills'];
+const RECORD_METRICAS = ['kills', 'kd', 'racha', 'asistencias', 'muertes', 'score'];
+const TIPOS = ['todas', 'customs', 'matchmaking'];
+const MODOS = ['slayer', 'ctf', 'oddball', 'koth', 'assault', 'otro'];
+// Columnas que se pueden sacrificar (en este orden) si la tabla no cabe.
+const COLS_OPCIONALES = ['tier', 'kda', 'slayer', 'a', 'tipo'];
+// Listas que se recortan (por el final) si aun así no cabe.
+const LISTAS = ['filas', 'partidas', 'ultimas', 'mapas', 'duplas', 'series', 'mapas_disponibles'];
+const TOO_BIG = JSON.stringify({ error: 'resultado_demasiado_grande' });
 
 const lower = s => String(s || '').toLowerCase();
+/** Clave de comparación de gamertags: sin mayúsculas ni espacios dobles (como roster.js). */
+const tagKey = s => String(s == null ? '' : s).trim().replace(/\s+/g, ' ').toLowerCase();
 /** "el shine" -> "shine": así le dicen en el grupo a casi todos. */
 const sinArticulo = s => String(s || '').replace(/^(el|la|los|las)\s+/, '');
+/** Nombre de mapa comparable: "The Pit" ~ "the pit" ~ "thepit"; sin acentos. */
+const mapKey = s => String(s == null ? '' : s).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const round2 = n => Math.round(n * 100) / 100;
+const num = v => Number(v) || 0;
+const res = x => (x === 'W' ? 'V' : x === 'L' ? 'D' : 'E');
 
 /** Gamertag reducido a caracteres inofensivos (ver encabezado). */
 function safeTag(tag) {
@@ -57,18 +73,60 @@ function fecha(ts) {
     return `${dateStr.slice(0, 5)} ${timeStr}`; // "dd/mm HH:MM" hora CDMX
 }
 
+/** Customs vs matchmaking. Sin el dato (cache viejo, tests) = custom. */
+const tipoDe = g => (g.is_matchmaking === true ? 'mm' : 'custom');
+
+/** Modo de juego en las categorías que pregunta la gente. */
+function modoDe(g) {
+    const m = modeOf(g.game_type_name);
+    if (m) return m;
+    return /ASSAULT|BOMB/i.test(String(g.game_type_name || '')) ? 'assault' : 'otro';
+}
+
+/**
+ * Mínimo de partidas para salir en un ranking. Con ventanas cortas se baja
+ * para que "quién fue el peor hoy" tenga respuesta con 1-2 partidas.
+ */
+function minPartidas(pr, minGames) {
+    if (['hoy', 'ayer', 'ultima_sesion'].includes(pr.periodo)) return 1;
+    if (pr.periodo === 'todo') return minGames;
+    if (pr.dias <= 7) return 2;
+    if (pr.dias <= 31) return 3;
+    return minGames;
+}
+
+// Esquemas compartidos (el mismo objeto en varias herramientas). Sin
+// descripciones largas: el mapeo "lo que dice la gente -> args" vive en las
+// REGLAS del prompt, una sola vez, para que TOOL_DEFS siga chico.
+const P_PERIODO = {
+    periodo: { type: 'string', enum: PERIODOS },
+    dias: { type: 'integer' }, // 1-365: lo acota resolvePeriod
+    // Sin maxLength/pattern a propósito (ahorra caracteres): statsExtra.parseYMD
+    // valida estricto YYYY-MM-DD y cualquier otra cosa es fecha_invalida.
+    desde: { type: 'string' },
+    hasta: { type: 'string' },
+    tipo: { type: 'string', enum: TIPOS },
+};
+const P_JUEGO = {
+    mapa: { type: 'string', maxLength: 30 },
+    modo: { type: 'string', enum: MODOS },
+};
+const GT = { type: 'string', maxLength: 32 };
+const LIMITE = { type: 'integer', minimum: 1, maximum: 10 };
+
 const TOOL_DEFS = [
     {
         type: 'function',
         name: 'ranking',
-        description: 'Tabla de jugadores del 4v4 ordenada por una métrica. Úsala para "quién es el mejor/peor", tops y comparaciones generales.',
+        description: 'Jugadores del grupo ordenados por métrica (tops, mejor/peor). slayer=Slayer Score 0-100.',
         parameters: {
             type: 'object',
             properties: {
-                metrica: { type: 'string', enum: METRICAS, description: 'slayer = Slayer Score 0-100 (ranking oficial). racha_kills = mejor racha de kills en una partida.' },
-                periodo: { type: 'string', enum: PERIODOS, description: 'todo, mes (30 días), semana (7 días) o ultima_sesion (la última noche jugada).' },
-                orden: { type: 'string', enum: ['mejor', 'peor'], description: 'mejor = de arriba hacia abajo; peor = los últimos de la tabla.' },
-                limite: { type: 'integer', minimum: 1, maximum: 10 },
+                metrica: { type: 'string', enum: METRICAS },
+                orden: { type: 'string', enum: ['mejor', 'peor'] },
+                limite: LIMITE,
+                ...P_PERIODO,
+                ...P_JUEGO,
             },
             required: ['metrica'],
         },
@@ -76,40 +134,40 @@ const TOOL_DEFS = [
     {
         type: 'function',
         name: 'jugador',
-        description: 'Perfil de un jugador del 4v4: récord, K/D, Slayer Score, racha, mejores mapas, duplas y últimas partidas.',
+        description: 'Perfil: récord, K/D, Slayer, rachas, mapas, duplas, últimas partidas.',
         parameters: {
             type: 'object',
-            properties: {
-                gamertag: { type: 'string', maxLength: 32, description: 'Gamertag o apodo. Usa "yo" para quien pregunta.' },
-                periodo: { type: 'string', enum: PERIODOS },
-            },
+            properties: { gamertag: GT, ...P_PERIODO },
             required: ['gamertag'],
         },
     },
     {
         type: 'function',
         name: 'versus',
-        description: 'Cara a cara entre dos jugadores del 4v4: cuántas veces ganó cada uno como rivales y cómo les va juntos.',
+        description: 'Cara a cara de dos jugadores: como rivales y juntos.',
         parameters: {
             type: 'object',
-            properties: {
-                a: { type: 'string', maxLength: 32, description: 'Gamertag o apodo. "yo" = quien pregunta.' },
-                b: { type: 'string', maxLength: 32 },
-            },
+            properties: { a: GT, b: GT, ...P_PERIODO },
             required: ['a', 'b'],
         },
     },
     {
         type: 'function',
         name: 'partidas',
-        description: 'Últimas partidas del 4v4 (mapa, marcador, ganadores, MVP). Con sesion="ultima" resume la última noche jugada.',
+        description: 'Partidas recientes y destacados del periodo. limite 1 o detalle: marcador completo.',
         parameters: {
             type: 'object',
-            properties: {
-                limite: { type: 'integer', minimum: 1, maximum: 10 },
-                gamertag: { type: 'string', maxLength: 32, description: 'Opcional: solo partidas de este jugador.' },
-                sesion: { type: 'string', enum: ['ultima'] },
-            },
+            properties: { limite: LIMITE, gamertag: GT, detalle: { type: 'boolean' }, ...P_PERIODO, ...P_JUEGO },
+        },
+    },
+    {
+        type: 'function',
+        name: 'records',
+        description: 'Mejores actuaciones en UNA sola partida.',
+        parameters: {
+            type: 'object',
+            properties: { metrica: { type: 'string', enum: RECORD_METRICAS }, limite: LIMITE, gamertag: GT, ...P_PERIODO, ...P_JUEGO },
+            required: ['metrica'],
         },
     },
     {
@@ -125,40 +183,137 @@ const TOOL_DEFS = [
 ];
 
 /**
+ * Ajusta el resultado al tope de caracteres ANTES de rendirse: primero quita
+ * columnas secundarias y luego recorta la lista más pesada. Una respuesta
+ * con 6 filas sirve; un "resultado_demasiado_grande" no.
+ * Solo toca objetos que el handler acaba de crear (nunca los del cache).
+ */
+function fitSize(result) {
+    let json = JSON.stringify(result);
+    if (json.length <= MAX_RESULT_CHARS) return json;
+    if (!result || typeof result !== 'object') return TOO_BIG;
+    const r = result;
+    const fits = () => { r.recortado = true; json = JSON.stringify(r); return json.length <= MAX_RESULT_CHARS; };
+
+    if (Array.isArray(r.cols) && Array.isArray(r.filas)) {
+        for (const c of COLS_OPCIONALES) {
+            const i = r.cols.indexOf(c);
+            if (i < 0) continue;
+            r.cols.splice(i, 1);
+            for (const f of r.filas) if (Array.isArray(f)) f.splice(i, 1);
+            if (fits()) return json;
+        }
+    }
+    for (let guard = 0; guard < 500; guard++) {
+        let best = null, bestLen = 0;
+        for (const k of LISTAS) {
+            const v = r[k];
+            if (!Array.isArray(v) || v.length <= 1) continue;
+            const len = JSON.stringify(v).length;
+            if (len > bestLen) { best = v; bestLen = len; }
+        }
+        if (!best) break;
+        best.pop();
+        if (fits()) return json;
+    }
+    return TOO_BIG;
+}
+
+/**
  * @param {object} ctx - contexto del server (gamesCache, outputDir, config, supabase)
  * @param {{now?: () => number}} [opts]
  */
 function createToolRunner(ctx, { now = Date.now } = {}) {
     const minGames = clampInt(ctx.config?.LEADERBOARD_MIN_GAMES, 5, 0, 1000);
 
-    /** Apodos del grupo -> gamertag (server/output/ai/apodos.json, editable a mano). */
+    /** apodos.json crudo: { "apodo": "Gamertag" } en el orden del archivo. */
     function loadApodos() {
         const raw = readJson(path.join(ctx.outputDir, 'ai', 'apodos.json'), {});
-        const map = new Map();
+        const out = [];
         if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
             for (const [apodo, tag] of Object.entries(raw)) {
-                if (typeof tag === 'string' && tag.trim()) map.set(sinArticulo(lower(apodo).trim()), tag.trim());
+                if (typeof tag === 'string' && tag.trim()) out.push([apodo, tag.trim()]);
             }
         }
-        return map;
+        return out;
+    }
+
+    /** Gamertags del torneo (config cruda: aunque esté inactiva o a medio llenar). */
+    function torneoTags() {
+        const raw = loadRawConfig(ctx.outputDir);
+        const tags = [];
+        for (const e of Array.isArray(raw?.equipos) ? raw.equipos : []) {
+            for (const j of Array.isArray(e?.jugadores) ? e.jugadores : []) {
+                for (const t of Array.isArray(j?.gamertags) ? j.gamertags : []) if (typeof t === 'string') tags.push(t);
+            }
+        }
+        return tags;
     }
 
     async function buildIndex() {
         const games = await ctx.gamesCache.getAllValidGamesWithPlayers(FORMAT);
         const board = buildLeaderboard(games, { minGames });
-        const rosterTags = new Set(loadRoster(ctx.outputDir).links.map(l => lower(l.gamertag)));
-        const visible = new Map(); // gamertag en minúsculas -> canónico
+        const apodosList = loadApodos();
+
+        // "Conocidos" = el grupo: roster + apodos + torneo. Es lo que la gente
+        // del chat reconoce; un random de matchmaking con buenas stats no.
+        const known = new Set([
+            ...loadRoster(ctx.outputDir).links.map(l => l.gamertag),
+            ...apodosList.map(([, tag]) => tag),
+            ...torneoTags(),
+        ].map(tagKey).filter(Boolean));
+
+        const visible = new Map(); // gamertag en minúsculas -> canónico (conocidos presentes)
+        const all = new Map();     // todos los que aparecen en el 4v4
         for (const p of board) {
             if (!safeTag(p.gamertag)) continue;
-            if (rosterTags.has(lower(p.gamertag)) || p.total_games >= minGames) visible.set(lower(p.gamertag), p.gamertag);
+            all.set(lower(p.gamertag), p.gamertag);
+            // Sin conocidos (instalación nueva) se cae a la regla vieja del mínimo.
+            const ok = known.size ? known.has(tagKey(p.gamertag)) : p.total_games >= minGames;
+            if (ok) visible.set(lower(p.gamertag), p.gamertag);
         }
         // El modelo ve la forma saneada; hay que poder volver a la canónica.
-        const lookup = new Map(visible);
-        for (const canon of visible.values()) lookup.set(lower(safeTag(canon)), canon);
-        return { games, board, visible, lookup };
+        const withSafe = m => {
+            const out = new Map(m);
+            for (const canon of m.values()) if (!out.has(lower(safeTag(canon)))) out.set(lower(safeTag(canon)), canon);
+            return out;
+        };
+
+        const apodos = new Map();    // apodo (sin artículo) -> gamertag
+        const preferido = new Map(); // tagKey -> primer apodo del archivo
+        for (const [apodo, tag] of apodosList) {
+            const k = sinArticulo(lower(apodo).trim());
+            if (!apodos.has(k)) apodos.set(k, tag);
+            const shown = safeText(apodo, 20);
+            if (shown && !preferido.has(tagKey(tag))) preferido.set(tagKey(tag), shown);
+        }
+        return { games, board, visible, lookup: withSafe(visible), lookupAll: withSafe(all), apodos, preferido };
     }
 
-    /** @returns {{tag: string, aprox?: boolean} | {error: string, parecidos?: string[]}} */
+    /**
+     * Junta los gamertags que salen en una respuesta para adjuntar sus apodos
+     * una sola vez (no por fila: ahorra caracteres).
+     */
+    function tagger(idx) {
+        const shown = new Set();
+        const tag = canon => { shown.add(canon); return safeTag(canon); };
+        return {
+            tag,
+            show: canon => (idx.visible.has(lower(canon)) ? tag(canon) : 'random'),
+            apodos() {
+                // Sin prototipo: un gamertag "__proto__" es una clave más, no un setter.
+                const o = Object.create(null);
+                let n = 0;
+                for (const c of shown) {
+                    const a = idx.preferido.get(tagKey(c));
+                    if (a && idx.visible.has(lower(c))) { o[safeTag(c)] = a; n++; }
+                }
+                return n ? o : undefined;
+            },
+        };
+    }
+
+    /** @returns {{tag: string, aprox?: boolean, conocido?: false} | {error: string}} */
     function resolveTag(input, idx, senderTag) {
         let raw = String(input == null ? '' : input).trim().slice(0, 32);
         if (!raw) return { error: 'falta_gamertag' };
@@ -171,11 +326,14 @@ function createToolRunner(ctx, { now = Date.now } = {}) {
         const full = lower(raw);
         if (idx.lookup.has(full)) return { tag: idx.lookup.get(full) };
         const key = sinArticulo(full);
-        const apodo = loadApodos().get(key);
+        const apodo = idx.apodos.get(key);
         if (apodo && idx.lookup.has(lower(apodo))) return { tag: idx.lookup.get(lower(apodo)) };
         if (idx.lookup.has(key)) return { tag: idx.lookup.get(key) };
-        // Coincidencia aproximada solo con 3+ caracteres: con 1-2 la regla de
-        // subcadena de matchGamertag casaría con cualquiera.
+        // Alguien de fuera del grupo nombrado EXACTO: se contesta, marcado,
+        // para que el modelo aclare que no es del grupo. Nunca aproximado.
+        if (idx.lookupAll.has(full)) return { tag: idx.lookupAll.get(full), conocido: false };
+        // Coincidencia aproximada (solo contra conocidos) con 3+ caracteres:
+        // con 1-2 la regla de subcadena de matchGamertag casaría con cualquiera.
         if (key.length >= 3) {
             const m = matchGamertag(key, idx.lookup);
             if (m.exact) return { tag: m.exact };
@@ -184,56 +342,117 @@ function createToolRunner(ctx, { now = Date.now } = {}) {
         return { error: 'jugador_no_encontrado', buscado: safeTag(raw) };
     }
 
-    const showTag = (idx, tag) => (idx.visible.has(lower(tag)) ? safeTag(tag) : 'random');
+    const flags = r => ({ ...(r.aprox ? { aprox: true } : {}), ...(r.conocido === false ? { conocido: false } : {}) });
 
-    function ranking(args, idx) {
-        const metrica = METRICAS.includes(args.metrica) ? args.metrica : 'slayer';
-        const periodo = PERIODOS.includes(args.periodo) ? args.periodo : 'todo';
-        const orden = args.orden === 'peor' ? 'peor' : 'mejor';
-        const limite = clampInt(args.limite, 5, 1, 10);
-        const games = filterByPeriod(idx.games, periodo, now());
-        const minPj = periodo === 'todo' ? minGames : MIN_PJ_POR_PERIODO[periodo];
+    /** Mapa pedido -> nombre real de los que existen (exacto, subcadena o typo). */
+    function resolveMap(input, games) {
+        const key = mapKey(input);
+        if (key.length < 3) return null;
+        const names = new Map();
+        for (const g of games) if (g.map_name && !names.has(mapKey(g.map_name))) names.set(mapKey(g.map_name), g.map_name);
+        if (names.has(key)) return names.get(key);
+        let best = null, bestDist = Infinity;
+        for (const [k, name] of names) {
+            if (k.length < 3) continue;
+            const dist = (k.includes(key) || key.includes(k)) ? Math.abs(k.length - key.length)
+                : (key.length >= 4 && levenshtein(key, k) <= 2 ? 100 + levenshtein(key, k) : Infinity);
+            if (dist < bestDist) { best = name; bestDist = dist; }
+        }
+        return best;
+    }
+
+    function mapasDisponibles(games) {
+        const n = new Map();
+        for (const g of games) if (g.map_name) n.set(g.map_name, (n.get(g.map_name) || 0) + 1);
+        return [...n].sort((a, b) => b[1] - a[1]).slice(0, 15).map(([m]) => safeText(m)).filter(Boolean);
+    }
+
+    /**
+     * Periodo + tipo (+ mapa/modo) sobre las partidas del índice.
+     * El periodo va primero sobre TODO el 4v4: "la última sesión" es la
+     * última noche, aunque luego se filtre a customs.
+     */
+    function applyFilters(a, idx, { juego = false } = {}) {
+        const pr = resolvePeriod(a, now());
+        if (pr.error) return { error: pr.error, formato: pr.formato };
+        let games = pr.filter(idx.games);
+        const meta = { periodo: pr.label };
+        const tipo = TIPOS.includes(a.tipo) ? a.tipo : 'todas';
+        if (tipo !== 'todas') {
+            const mm = tipo === 'matchmaking';
+            games = games.filter(g => (tipoDe(g) === 'mm') === mm);
+            meta.tipo = tipo;
+        }
+        if (juego) {
+            if (typeof a.mapa === 'string' && a.mapa.trim()) {
+                const m = resolveMap(a.mapa.slice(0, 30), idx.games);
+                if (!m) return { error: 'mapa_no_encontrado', buscado: safeText(a.mapa), mapas_disponibles: mapasDisponibles(idx.games) };
+                games = games.filter(g => mapKey(g.map_name) === mapKey(m));
+                meta.mapa = safeText(m);
+            }
+            if (MODOS.includes(a.modo)) {
+                games = games.filter(g => modoDe(g) === a.modo);
+                meta.modo = a.modo;
+            }
+        }
+        meta.partidas_en_periodo = games.length;
+        return { games, pr, meta };
+    }
+
+    function ranking(a, idx) {
+        const f = applyFilters(a, idx, { juego: true });
+        if (f.error) return f;
+        const metrica = METRICAS.includes(a.metrica) ? a.metrica : 'slayer';
+        const orden = a.orden === 'peor' ? 'peor' : 'mejor';
+        const limite = clampInt(a.limite, 5, 1, 10);
+        const minPj = minPartidas(f.pr, minGames);
+        const T = tagger(idx);
 
         const valor = {
             slayer: p => p.slayer_score,
             kd: p => p.overall_kd,
             kda: p => p.kda,
             kills: p => p.total_kills,
+            asistencias: p => p.total_assists,
+            muertes: p => p.total_deaths,
+            kills_por_partida: p => (p.total_games ? round2(p.total_kills / p.total_games) : 0),
             victorias: p => p.wins,
-            winrate: p => (p.total_games ? p.wins / p.total_games : 0),
+            derrotas: p => p.losses,
+            winrate: p => (p.total_games ? Math.round((p.wins / p.total_games) * 100) : 0),
             partidas: p => p.total_games,
             racha_kills: p => p.best_spree,
         }[metrica];
 
-        const rows = buildLeaderboard(games, { minGames: minPj })
+        const rows = buildLeaderboard(f.games, { minGames: minPj })
             .filter(p => idx.visible.has(lower(p.gamertag)) && p.total_games >= minPj)
-            .sort((a, b) => (valor(b) - valor(a)) || (b.total_games - a.total_games));
-        const total = rows.length;
+            .sort((x, y) => (valor(y) - valor(x)) || (y.total_games - x.total_games));
         const pick = orden === 'peor' ? rows.slice(-limite).reverse() : rows.slice(0, limite);
 
         return {
-            periodo, metrica, orden,
-            partidas_en_periodo: games.length,
-            jugadores_en_tabla: total,
+            ...f.meta, metrica, orden,
+            jugadores_en_tabla: rows.length,
             min_partidas: minPj,
-            cols: ['pos', 'gt', 'pj', 'v', 'd', 'kd', 'kda', 'kills', 'muertes', 'slayer', 'tier'],
+            cols: ['pos', 'gt', 'valor', 'pj', 'v', 'd', 'kd', 'kda', 'k', 'm', 'a', 'slayer', 'tier'],
             filas: pick.map(p => [
-                rows.indexOf(p) + 1, safeTag(p.gamertag), p.total_games, p.wins, p.losses,
-                p.overall_kd, p.kda, p.total_kills, p.total_deaths, p.slayer_score, p.tier,
+                rows.indexOf(p) + 1, T.tag(p.gamertag), valor(p), p.total_games, p.wins, p.losses,
+                p.overall_kd, p.kda, p.total_kills, p.total_deaths, p.total_assists, p.slayer_score, p.tier,
             ]),
+            apodos: T.apodos(),
         };
     }
 
-    function jugador(args, idx, senderTag) {
-        const r = resolveTag(args.gamertag, idx, senderTag);
+    function jugador(a, idx, senderTag) {
+        const r = resolveTag(a.gamertag, idx, senderTag);
         if (r.error) return r;
-        const periodo = PERIODOS.includes(args.periodo) ? args.periodo : 'todo';
-        const games = filterByPeriod(idx.games, periodo, now());
+        const f = applyFilters(a, idx);
+        if (f.error) return f;
+        const T = tagger(idx);
+        const { games } = f;
         const profile = computePlayerProfile(games, r.tag);
-        if (!profile) return { gt: safeTag(r.tag), periodo, error: 'sin_partidas_en_el_periodo' };
+        if (!profile) return { gt: T.tag(r.tag), ...flags(r), ...f.meta, error: 'sin_partidas_en_el_periodo', apodos: T.apodos() };
 
         const ranked = idx.board.filter(p => !p.is_placement && idx.visible.has(lower(p.gamertag)));
-        const pos = ranked.findIndex(p => lower(p.gamertag) === lower(r.tag));
+        const pos = r.conocido === false ? -1 : ranked.findIndex(p => lower(p.gamertag) === lower(r.tag));
         const entry = buildLeaderboard(games, { minGames }).find(p => lower(p.gamertag) === lower(r.tag));
         const racha = computeStreaks(games, r.tag);
 
@@ -242,14 +461,14 @@ function createToolRunner(ctx, { now = Date.now } = {}) {
             const [x, y] = key.split('|');
             const otro = x === lower(r.tag) ? y : (y === lower(r.tag) ? x : null);
             if (!otro || !idx.visible.has(otro)) continue;
-            duplas.push({ con: safeTag(idx.visible.get(otro)), pj: d.games, v: d.wins, d: d.losses });
+            duplas.push({ canon: idx.visible.get(otro), pj: d.games, v: d.wins, d: d.losses });
         }
-        duplas.sort((a, b) => b.pj - a.pj);
+        duplas.sort((x, y) => y.pj - x.pj);
 
         return {
-            gt: safeTag(profile.gamertag),
-            ...(r.aprox ? { aprox: true } : {}),
-            periodo,
+            gt: T.tag(profile.gamertag),
+            ...flags(r),
+            ...f.meta,
             pj: profile.games, v: profile.wins, d: profile.losses, e: profile.draws,
             winrate: profile.games ? Math.round((profile.wins / profile.games) * 100) : 0,
             kills: profile.kills, muertes: profile.deaths, asistencias: profile.assists,
@@ -261,27 +480,32 @@ function createToolRunner(ctx, { now = Date.now } = {}) {
             racha_actual: racha.actual, mejor_racha_victorias: racha.mejorV, peor_racha_derrotas: racha.peorD,
             mapas: computeMapStats(games, r.tag).slice(0, 5)
                 .map(m => ({ mapa: safeText(m.mapa), pj: m.pj, v: m.v, d: m.d, kd: m.kd })),
-            duplas: duplas.slice(0, 4),
+            duplas: duplas.slice(0, 4).map(d => ({ con: T.tag(d.canon), pj: d.pj, v: d.v, d: d.d })),
             ultimas: profile.history.slice(0, 5).map(h => ({
-                fecha: fecha(h.timestamp), mapa: safeText(h.map_name),
-                r: h.result === 'W' ? 'V' : h.result === 'L' ? 'D' : 'E',
+                fecha: fecha(h.timestamp), mapa: safeText(h.map_name), r: res(h.result),
                 k: h.kills, m: h.deaths, a: h.assists,
             })),
+            apodos: T.apodos(),
         };
     }
 
-    function versus(args, idx, senderTag) {
-        const ra = resolveTag(args.a, idx, senderTag);
+    function versus(a, idx, senderTag) {
+        const ra = resolveTag(a.a, idx, senderTag);
         if (ra.error) return { ...ra, lado: 'a' };
-        const rb = resolveTag(args.b, idx, senderTag);
+        const rb = resolveTag(a.b, idx, senderTag);
         if (rb.error) return { ...rb, lado: 'b' };
         if (lower(ra.tag) === lower(rb.tag)) return { error: 'son_el_mismo_jugador' };
+        const f = applyFilters(a, idx);
+        if (f.error) return f;
+        const T = tagger(idx);
 
-        const h = computeH2H(idx.games, ra.tag, rb.tag);
-        const res = x => (x === 'W' ? 'V' : x === 'L' ? 'D' : 'E');
+        const h = computeH2H(f.games, ra.tag, rb.tag);
+        const fuera = [ra, rb].filter(x => x.conocido === false).map(x => safeTag(x.tag));
         return {
-            a: safeTag(h.p1), b: safeTag(h.p2),
+            a: T.tag(h.p1), b: T.tag(h.p2),
             ...((ra.aprox || rb.aprox) ? { aprox: true } : {}),
+            ...(fuera.length ? { conocido: false, no_son_del_grupo: fuera } : {}),
+            ...f.meta,
             como_rivales: { pj: h.rivals.total, gana_a: h.rivals.p1Wins, gana_b: h.rivals.p2Wins, empates: h.rivals.draws },
             como_equipo: { pj: h.duo.total, v: h.duo.wins, d: h.duo.losses, e: h.duo.draws },
             ultimas: h.shared.slice(0, 3).map(s => ({
@@ -289,56 +513,129 @@ function createToolRunner(ctx, { now = Date.now } = {}) {
                 a: { k: s.p1.kills, m: s.p1.deaths, r: res(s.p1.result) },
                 b: { k: s.p2.kills, m: s.p2.deaths, r: res(s.p2.result) },
             })),
+            apodos: T.apodos(),
         };
     }
 
-    function partidas(args, idx, senderTag) {
-        const limite = clampInt(args.limite, 5, 1, 10);
-        let games = idx.games;
-        const out = {};
-        if (args.sesion === 'ultima') games = filterByPeriod(games, 'ultima_sesion', now());
-        if (args.gamertag) {
-            const r = resolveTag(args.gamertag, idx, senderTag);
-            if (r.error) return r;
-            games = games.filter(g => (g.players || []).some(p => lower(p.gamertag) === lower(r.tag)));
-            out.gt = safeTag(r.tag);
+    /** Marcador completo de una partida: por equipo, conocidos por nombre y el resto "random". */
+    function scoreboard(g, T) {
+        const outcomes = teamOutcomes(g);
+        const teams = new Map();
+        for (const p of g.players || []) {
+            const tid = p.team_id ?? 0;
+            if (!teams.has(tid)) teams.set(tid, { score: 0, members: [] });
+            const t = teams.get(tid);
+            t.score += num(p.score);
+            t.members.push(p);
         }
+        return [...teams.values()].sort((x, y) => y.score - x.score).map(t => ({
+            score: t.score,
+            r: res(outcomes.get(t.members[0].gamertag)),
+            jugadores: [...t.members].sort((x, y) => num(y.kills) - num(x.kills))
+                .map(p => [T.show(p.gamertag), num(p.kills), num(p.deaths), num(p.assists)]),
+        }));
+    }
 
-        if (args.sesion === 'ultima' && games.length) {
+    function partidas(a, idx, senderTag) {
+        // Compatibilidad: sesion "ultima" (esquema viejo) = periodo ultima_sesion.
+        const args = (a.sesion === 'ultima' && a.periodo == null) ? { ...a, periodo: 'ultima_sesion' } : a;
+        const limite = clampInt(args.limite, 5, 1, 10);
+        const T = tagger(idx);
+        const out = {};
+        let who = null;
+        if (args.gamertag) {
+            who = resolveTag(args.gamertag, idx, senderTag);
+            if (who.error) return who;
+        }
+        const f = applyFilters(args, idx, { juego: true });
+        if (f.error) return f;
+        let { games } = f;
+        if (who) {
+            games = games.filter(g => (g.players || []).some(p => lower(p.gamertag) === lower(who.tag)));
+            out.gt = T.tag(who.tag);
+            Object.assign(out, flags(who));
+        }
+        Object.assign(out, f.meta, { total: games.length });
+
+        // Destacados (solo del grupo) cuando se pide un periodo acotado.
+        if (f.pr.periodo !== 'todo' && games.length) {
             const dest = buildLeaderboard(games, { minGames: 1 })
                 .filter(p => idx.visible.has(lower(p.gamertag)))
-                .sort((a, b) => (b.total_kills - b.total_deaths) - (a.total_kills - a.total_deaths));
-            const fila = p => ({ gt: safeTag(p.gamertag), pj: p.total_games, k: p.total_kills, m: p.total_deaths, kd: p.overall_kd });
-            out.sesion = {
-                fecha: fecha(games[games.length - 1].timestamp),
-                pj: games.length,
+                .sort((x, y) => (y.total_kills - y.total_deaths) - (x.total_kills - x.total_deaths));
+            const fila = p => ({ gt: T.tag(p.gamertag), pj: p.total_games, k: p.total_kills, m: p.total_deaths, kd: p.overall_kd });
+            const crono = [...games].sort((x, y) => new Date(x.timestamp) - new Date(y.timestamp));
+            out.resumen = {
+                desde: fecha(crono[0].timestamp),
                 mejores: dest.slice(0, 3).map(fila),
                 peores: dest.length > 3 ? dest.slice(-2).reverse().map(fila) : [],
             };
         }
 
-        out.total = games.length;
-        out.partidas = games.slice(0, limite).map(g => {
+        const list = games.slice(0, limite);
+        out.partidas = list.map(g => {
             const outcomes = teamOutcomes(g);
             const scores = new Map();
             let mvp = null;
             for (const p of g.players || []) {
                 const tid = p.team_id ?? 0;
-                scores.set(tid, (scores.get(tid) || 0) + (Number(p.score) || 0));
-                const kda = ((Number(p.kills) || 0) + (Number(p.assists) || 0)) / Math.max(Number(p.deaths) || 0, 1);
+                scores.set(tid, (scores.get(tid) || 0) + num(p.score));
+                const kda = (num(p.kills) + num(p.assists)) / Math.max(num(p.deaths), 1);
                 if (!mvp || kda > mvp.kda) mvp = { kda, p };
             }
-            const ganadores = (g.players || []).filter(p => outcomes.get(p.gamertag) === 'W').map(p => showTag(idx, p.gamertag));
+            const ganadores = (g.players || []).filter(p => outcomes.get(p.gamertag) === 'W').map(p => T.show(p.gamertag));
             return {
                 fecha: fecha(g.timestamp),
                 mapa: safeText(g.map_name),
                 modo: safeText(g.game_type_name, 20),
-                marcador: [...scores.values()].sort((a, b) => b - a).join('-'),
+                tipo: tipoDe(g),
+                marcador: [...scores.values()].sort((x, y) => y - x).join('-'),
                 ganadores: ganadores.length ? ganadores : 'empate',
-                mvp: mvp ? `${showTag(idx, mvp.p.gamertag)} ${mvp.p.kills}-${mvp.p.deaths}` : null,
+                mvp: mvp ? `${T.show(mvp.p.gamertag)} ${mvp.p.kills}-${mvp.p.deaths}` : null,
             };
         });
+        if (list.length && (limite === 1 || args.detalle === true)) out.detalle = scoreboard(list[0], T);
+        out.apodos = T.apodos();
         return out;
+    }
+
+    function records(a, idx, senderTag) {
+        let who = null;
+        if (a.gamertag) {
+            who = resolveTag(a.gamertag, idx, senderTag);
+            if (who.error) return who;
+        }
+        const f = applyFilters(a, idx, { juego: true });
+        if (f.error) return f;
+        const metrica = RECORD_METRICAS.includes(a.metrica) ? a.metrica : 'kills';
+        const limite = clampInt(a.limite, 5, 1, 10);
+        const T = tagger(idx);
+        const valor = {
+            kills: p => num(p.kills),
+            kd: p => (num(p.deaths) > 0 ? round2(num(p.kills) / num(p.deaths)) : num(p.kills)),
+            racha: p => num(p.most_kills_in_a_row),
+            asistencias: p => num(p.assists),
+            muertes: p => num(p.deaths),
+            score: p => num(p.score),
+        }[metrica];
+
+        const rows = [];
+        for (const g of f.games) {
+            for (const p of g.players || []) {
+                const ok = who ? lower(p.gamertag) === lower(who.tag) : idx.visible.has(lower(p.gamertag));
+                if (ok) rows.push({ g, p, v: valor(p) });
+            }
+        }
+        rows.sort((x, y) => (y.v - x.v) || (num(y.p.kills) - num(x.p.kills))
+            || (new Date(y.g.timestamp) - new Date(x.g.timestamp)));
+        return {
+            ...(who ? { gt: T.tag(who.tag), ...flags(who) } : {}),
+            ...f.meta, metrica,
+            cols: ['gt', 'valor', 'k', 'm', 'a', 'mapa', 'fecha', 'tipo'],
+            filas: rows.slice(0, limite).map(({ g, p, v }) => [
+                T.tag(p.gamertag), v, num(p.kills), num(p.deaths), num(p.assists), safeText(g.map_name, 20), fecha(g.timestamp), tipoDe(g),
+            ]),
+            apodos: T.apodos(),
+        };
     }
 
     async function torneo(args) {
@@ -374,7 +671,7 @@ function createToolRunner(ctx, { now = Date.now } = {}) {
         };
     }
 
-    const HANDLERS = { ranking, jugador, versus, partidas };
+    const HANDLERS = { ranking, jugador, versus, partidas, records };
 
     /**
      * Ejecuta una herramienta. Nunca lanza: un error se devuelve como dato
@@ -382,7 +679,7 @@ function createToolRunner(ctx, { now = Date.now } = {}) {
      * @param {string} name
      * @param {object} args - ya parseados (JSON del modelo)
      * @param {{senderTag?: string|null}} [who]
-     * @returns {Promise<string>} JSON compacto
+     * @returns {Promise<string>} JSON compacto (≤ MAX_RESULT_CHARS)
      */
     async function run(name, args, { senderTag = null } = {}) {
         let result;
@@ -393,15 +690,14 @@ function createToolRunner(ctx, { now = Date.now } = {}) {
             // o "toString" llamarían a métodos heredados de Object.
             else if (Object.hasOwn(HANDLERS, name)) result = HANDLERS[name](a, await buildIndex(), senderTag);
             else result = { error: 'herramienta_desconocida' };
+            return fitSize(result);
         } catch (err) {
             ctx.logger?.warn?.({ err, tool: name }, 'Herramienta de IA falló');
-            result = { error: 'fallo_interno' };
+            return JSON.stringify({ error: 'fallo_interno' });
         }
-        const json = JSON.stringify(result);
-        return json.length > MAX_RESULT_CHARS ? JSON.stringify({ error: 'resultado_demasiado_grande' }) : json;
     }
 
     return { run };
 }
 
-module.exports = { TOOL_DEFS, createToolRunner, safeTag, safeText, FORMAT };
+module.exports = { TOOL_DEFS, createToolRunner, safeTag, safeText, FORMAT, MAX_RESULT_CHARS };

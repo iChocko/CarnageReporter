@@ -7,7 +7,7 @@
 const { test } = require('node:test');
 const assert = require('assert');
 
-const { filterByPeriod, computeStreaks, computeMapStats, PERIODOS } = require('../../utils/statsExtra');
+const { filterByPeriod, resolvePeriod, cdmxDayStart, cdmxOffsetMs, parseYMD, computeStreaks, computeMapStats, PERIODOS } = require('../../utils/statsExtra');
 
 const MIN = 60 * 1000;
 const DAY = 24 * 60 * MIN;
@@ -33,8 +33,8 @@ const snapshot = x => structuredClone(x);
 
 // ---------------------------------------------------------------- filterByPeriod
 
-test('filterByPeriod: PERIODOS expone los cuatro periodos', () => {
-    assert.deepStrictEqual(PERIODOS, ['todo', 'mes', 'semana', 'ultima_sesion']);
+test('filterByPeriod: PERIODOS expone los ocho periodos', () => {
+    assert.deepStrictEqual(PERIODOS, ['todo', 'hoy', 'ayer', 'semana', 'mes', 'ultima_sesion', 'dias', 'rango']);
 });
 
 test('filterByPeriod todo: devuelve una COPIA con todas las partidas', () => {
@@ -48,7 +48,9 @@ test('filterByPeriod todo: devuelve una COPIA con todas las partidas', () => {
 
 test('filterByPeriod: periodo desconocido o undefined se comporta como todo', () => {
     const games = [game({ ts: NOW - DAY }), game({ ts: NOW - 90 * DAY })];
-    assert.strictEqual(filterByPeriod(games, 'ayer', NOW).length, 2);
+    // 'ayer' ya es un periodo válido; se prueba con nombres que no existen.
+    assert.strictEqual(filterByPeriod(games, 'siglo', NOW).length, 2);
+    assert.strictEqual(filterByPeriod(games, '__proto__', NOW).length, 2);
     assert.strictEqual(filterByPeriod(games, undefined, NOW).length, 2);
 });
 
@@ -341,4 +343,140 @@ test('computeMapStats NO muta la entrada', () => {
     const antes = snapshot(games);
     computeMapStats(games, 'Ana');
     assert.deepStrictEqual(games, antes);
+});
+
+// ---------------------------------------------------------------- resolvePeriod (CDMX)
+
+const at = iso => Date.parse(iso);
+const ids = (pr, games) => pr.filter(games).map(g => g.game_unique_id);
+
+test('cdmxOffsetMs: -6 h hoy (sin horario de verano desde 2022) y -5 h en un verano viejo', () => {
+    assert.strictEqual(cdmxOffsetMs(at('2026-12-01T05:30:00Z')), -6 * 3600e3);
+    assert.strictEqual(cdmxOffsetMs(at('2026-07-01T12:00:00Z')), -6 * 3600e3);
+    assert.strictEqual(cdmxOffsetMs(at('2015-07-01T12:00:00Z')), -5 * 3600e3);
+});
+
+test('cdmxDayStart: medianoche CDMX en UTC (06:00Z hoy; 05:00Z con el horario de verano de 2015)', () => {
+    assert.strictEqual(new Date(cdmxDayStart(2026, 11, 30)).toISOString(), '2026-11-30T06:00:00.000Z');
+    assert.strictEqual(new Date(cdmxDayStart(2026, 12, 31)).toISOString(), '2026-12-31T06:00:00.000Z');
+    assert.strictEqual(new Date(cdmxDayStart(2015, 7, 1)).toISOString(), '2015-07-01T05:00:00.000Z');
+});
+
+test('parseYMD: estricto (formato y fecha real de calendario)', () => {
+    assert.deepStrictEqual(parseYMD('2026-11-25'), { y: 2026, m: 11, d: 25 });
+    assert.deepStrictEqual(parseYMD(' 2024-02-29 '), { y: 2024, m: 2, d: 29 }, 'bisiesto');
+    for (const bad of ['2026-02-30', '2025-02-29', '2026-13-01', '2026-00-10', '26-11-25', '2026/11/25', '2026-1-5', '25/11/2026',
+        'ayer', '', null, undefined, 20261125, {}, ['2026-11-25'], '2026-11-25T00:00', '1999-12-31', '2101-01-01']) {
+        assert.strictEqual(parseYMD(bad), null, JSON.stringify(bad));
+    }
+});
+
+test('resolvePeriod hoy/ayer: días de calendario CDMX; a las 05:30 UTC todavía es "ayer" en CDMX', () => {
+    // 2026-12-01T05:30Z = 2026-11-30 23:30 en CDMX: "hoy" es el 30 de noviembre.
+    const now = at('2026-12-01T05:30:00Z');
+    const games = [
+        game({ ts: at('2026-12-01T05:29:00Z'), id: 'hoy-2329' }),
+        game({ ts: at('2026-11-30T06:00:00Z'), id: 'hoy-0000' }),
+        game({ ts: at('2026-11-30T05:59:59Z'), id: 'ayer-2359' }),
+        game({ ts: at('2026-11-29T06:00:00Z'), id: 'ayer-0000' }),
+        game({ ts: at('2026-11-29T05:59:00Z'), id: 'antier' }),
+    ];
+    const hoy = resolvePeriod({ periodo: 'hoy' }, now);
+    assert.strictEqual(hoy.periodo, 'hoy');
+    assert.strictEqual(hoy.label, 'hoy (2026-11-30)');
+    assert.deepStrictEqual(ids(hoy, games), ['hoy-2329', 'hoy-0000']);
+    const ayer = resolvePeriod({ periodo: 'ayer' }, now);
+    assert.strictEqual(ayer.label, 'ayer (2026-11-29)');
+    assert.deepStrictEqual(ids(ayer, games), ['ayer-2359', 'ayer-0000']);
+    // Cinco minutos después de la medianoche CDMX ya es otro día.
+    const despues = at('2026-12-01T06:05:00Z');
+    assert.strictEqual(resolvePeriod({ periodo: 'hoy' }, despues).label, 'hoy (2026-12-01)');
+    assert.deepStrictEqual(ids(resolvePeriod({ periodo: 'hoy' }, despues), games), []);
+    assert.deepStrictEqual(ids(resolvePeriod({ periodo: 'ayer' }, despues), games), ['hoy-2329', 'hoy-0000']);
+});
+
+test('resolvePeriod hoy/ayer: cambio de mes y de año', () => {
+    const now = at('2027-01-01T07:00:00Z'); // 1 de enero 01:00 CDMX
+    assert.strictEqual(resolvePeriod({ periodo: 'ayer' }, now).label, 'ayer (2026-12-31)');
+    const g = [game({ ts: at('2027-01-01T05:00:00Z'), id: 'nochevieja' })];
+    assert.deepStrictEqual(ids(resolvePeriod({ periodo: 'ayer' }, now), g), ['nochevieja']);
+});
+
+test('resolvePeriod dias: N×24 h móviles; también sin periodo ("dias" solo); se acota a 1-365', () => {
+    const games = [
+        game({ ts: NOW - 2 * DAY, id: 'a' }), game({ ts: NOW - 3 * DAY, id: 'borde' }), game({ ts: NOW - 3 * DAY - 1, id: 'fuera' }),
+    ];
+    const p = resolvePeriod({ periodo: 'dias', dias: 3 }, NOW);
+    assert.deepStrictEqual([p.periodo, p.label, p.dias], ['dias', 'últimos 3 días', 3]);
+    assert.deepStrictEqual(ids(p, games), ['a', 'borde']);
+    for (const args of [{ dias: 3 }, { dias: '3' }, { periodo: 'nope', dias: 3 }]) {
+        const q = resolvePeriod(args, NOW);
+        assert.deepStrictEqual([q.periodo, q.label], ['dias', 'últimos 3 días'], JSON.stringify(args));
+    }
+    assert.strictEqual(resolvePeriod({ dias: 0 }, NOW).dias, 1);
+    assert.strictEqual(resolvePeriod({ dias: 1 }, NOW).label, 'últimas 24 horas');
+    assert.strictEqual(resolvePeriod({ dias: -9 }, NOW).dias, 1);
+    assert.strictEqual(resolvePeriod({ dias: 1e9 }, NOW).dias, 365);
+    assert.strictEqual(resolvePeriod({ periodo: 'dias' }, NOW).dias, 7, 'periodo dias sin N = 7');
+    assert.strictEqual(resolvePeriod({ periodo: 'dias', dias: 'abc' }, NOW).dias, 7);
+    assert.strictEqual(resolvePeriod({ dias: 'abc' }, NOW).periodo, 'todo', 'dias basura sin periodo = todo');
+    assert.strictEqual(resolvePeriod({ dias: {} }, NOW).periodo, 'todo');
+    // periodo explícito manda sobre dias
+    assert.strictEqual(resolvePeriod({ periodo: 'semana', dias: 3 }, NOW).dias, 7);
+});
+
+test('resolvePeriod semana/mes/todo/ultima_sesion: etiquetas cortas', () => {
+    assert.strictEqual(resolvePeriod({ periodo: 'semana' }, NOW).label, 'últimos 7 días');
+    assert.strictEqual(resolvePeriod({ periodo: 'mes' }, NOW).label, 'últimos 30 días');
+    assert.strictEqual(resolvePeriod({}, NOW).label, 'todo');
+    assert.strictEqual(resolvePeriod(null, NOW).periodo, 'todo');
+    assert.strictEqual(resolvePeriod('semana', NOW).periodo, 'todo', 'un string suelto no es args');
+    assert.strictEqual(resolvePeriod({ periodo: 'ultima_sesion' }, NOW).label, 'última sesión');
+});
+
+test('resolvePeriod rango: inclusive por días CDMX, al revés se voltea, solo desde = hasta hoy, solo hasta = ese día', () => {
+    const now = at('2026-12-01T05:30:00Z'); // 30/nov 23:30 CDMX
+    const games = [
+        game({ ts: at('2026-12-01T05:00:00Z'), id: '30nov-noche' }),
+        game({ ts: at('2026-11-26T05:59:00Z'), id: '25nov-2359' }),
+        game({ ts: at('2026-11-25T06:00:00Z'), id: '25nov-0000' }),
+        game({ ts: at('2026-11-25T05:59:00Z'), id: '24nov' }),
+    ];
+    const r = resolvePeriod({ periodo: 'rango', desde: '2026-11-25', hasta: '2026-11-30' }, now);
+    assert.deepStrictEqual([r.periodo, r.label, r.dias], ['rango', 'del 2026-11-25 al 2026-11-30', 6]);
+    assert.deepStrictEqual(ids(r, games), ['30nov-noche', '25nov-2359', '25nov-0000']);
+    const reves = resolvePeriod({ periodo: 'rango', desde: '2026-11-30', hasta: '2026-11-25' }, now);
+    assert.strictEqual(reves.label, r.label);
+    assert.deepStrictEqual(ids(reves, games), ids(r, games));
+    const unDia = resolvePeriod({ desde: '2026-11-25', hasta: '2026-11-25' }, now);
+    assert.deepStrictEqual([unDia.periodo, unDia.label], ['rango', 'el 2026-11-25']);
+    assert.deepStrictEqual(ids(unDia, games), ['25nov-2359', '25nov-0000']);
+    assert.strictEqual(resolvePeriod({ desde: '2026-11-25' }, now).label, 'del 2026-11-25 al 2026-11-30', 'sin hasta = hasta hoy (CDMX)');
+    assert.strictEqual(resolvePeriod({ hasta: '2026-11-24' }, now).label, 'el 2026-11-24');
+});
+
+test('resolvePeriod rango: fechas inválidas -> error; más de 366 días se recorta a los 366 más recientes', () => {
+    for (const args of [
+        { periodo: 'rango' }, { periodo: 'rango', desde: '2026-02-30' }, { periodo: 'rango', desde: '2026-11-25', hasta: 'mañana' },
+        { desde: '25/11/2026' }, { periodo: 'rango', desde: '', hasta: '' }, { periodo: 'rango', desde: 5 },
+    ]) {
+        assert.deepStrictEqual(resolvePeriod(args, NOW), { error: 'fecha_invalida', formato: 'YYYY-MM-DD' }, JSON.stringify(args));
+    }
+    const big = resolvePeriod({ desde: '2020-01-01', hasta: '2026-11-30' }, NOW);
+    assert.strictEqual(big.dias, 366);
+    assert.strictEqual(big.label, 'del 2025-11-30 al 2026-11-30');
+    const g = [game({ ts: at('2025-11-30T07:00:00Z'), id: 'dentro' }), game({ ts: at('2025-11-30T05:00:00Z'), id: 'fuera' })];
+    assert.deepStrictEqual(ids(big, g), ['dentro']);
+    assert.strictEqual(resolvePeriod({ desde: '2025-12-01', hasta: '2026-11-30' }, NOW).dias, 365);
+});
+
+test('resolvePeriod: el filtro devuelve copia y no muta (todos los periodos)', () => {
+    const games = [game({ ts: NOW - DAY }), game({ ts: NOW - 3 * DAY }), game({ ts: NOW - 40 * DAY })];
+    const antes = snapshot(games);
+    for (const args of [{}, { periodo: 'hoy' }, { periodo: 'ayer' }, { dias: 2 }, { periodo: 'semana' }, { periodo: 'mes' },
+        { periodo: 'ultima_sesion' }, { desde: '2026-11-01', hasta: '2026-11-30' }]) {
+        const out = resolvePeriod(args, NOW).filter(games);
+        assert.notStrictEqual(out, games);
+        assert.deepStrictEqual(games, antes, JSON.stringify(args));
+    }
 });

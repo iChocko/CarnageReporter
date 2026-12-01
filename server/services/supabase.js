@@ -290,7 +290,7 @@ class SupabaseService {
         const validGames = (opts) => {
             let query = this.client
                 .from('games')
-                .select('id, game_unique_id, map_name, game_type_name, timestamp, duration, is_teams_enabled, format', opts)
+                .select('id, game_unique_id, map_name, game_type_name, timestamp, duration, is_teams_enabled, format, is_matchmaking, hopper_name', opts)
                 .eq('is_voided', false);
             if (format) query = query.eq('format', format);
             return query;
