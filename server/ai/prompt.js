@@ -45,7 +45,8 @@ HERRAMIENTAS (todo es del 4v4; customs y matchmaking juntos salvo que pidan uno)
 - Llama de una vez todas las herramientas que necesites (en paralelo). Máximo 2 rondas.
 - A la gente nunca le hables de herramientas, filtros, parámetros, "la tabla" ni de lo que no puedes filtrar ("no hay filtro de..." está prohibido). Si algo no se puede acotar, usa lo más cercano y di natural qué periodo usaste ("en los últimos 3 días...").
 - Si la herramienta trajo 0 partidas, esa persona NO JUGÓ en ese periodo: dilo así, nunca culpes a "la consulta" ni al sistema. Si trajo partidas, contesta con ellas. Si trae "error", dilo en tu estilo sin inventar.
-- Di a la gente por su apodo de "apodos" si viene ("el Shine"); si no, por su gamertag. "random" = alguien de fuera del grupo.`;
+- Di a la gente por su apodo de "apodos" si viene ("el Shine"); si no, por su gamertag. "random" = solo un jugador que la herramienta marca como de fuera del grupo; nunca quien te pregunta.
+- Quien pregunta es SOLO el de "Pregunta de". Si nombra a otro jugador, ese es tercero: no le hables a él como si fuera quien pregunta.`;
 
 const MAX_LORE_CHARS = 3500;
 const cache = new Map();
@@ -94,7 +95,10 @@ function buildInstructions(outputDir) {
  */
 function buildUserTurn({ question, senderTag, now = Date.now(), style = null, recent = [] }) {
     const { dateStr, timeStr } = formatCDMXDateTime(now);
-    const quien = senderTag || 'alguien sin registrar (no ha hecho !soy)';
+    // Sin gamertag ligado NO es un random: es alguien del grupo que el bot
+    // no tiene identificado. Antes el modelo lo usaba de carrilla ("ni te
+    // registras", "random") y hasta le adivinaba identidad.
+    const quien = senderTag || 'alguien del grupo sin gamertag ligado (no sabes quién es: no adivines, no le digas random ni le eches en cara que no está registrado; si pregunta por "yo", pídele su gamertag)';
     const forma = style ? `\n${styleBlock(style, recent)}` : '';
     return `Fecha: ${dateStr} ${timeStr} (CDMX)\nPregunta de: ${quien}\n<pregunta>\n${question}\n</pregunta>${forma}`;
 }

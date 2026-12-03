@@ -104,11 +104,11 @@ test('primera petición: instrucciones, turno del usuario, herramientas, tool_ch
     assert.ok(req.signal instanceof AbortSignal);
 });
 
-test('senderTag null: el turno del usuario lo marca como "sin registrar" y las herramientas reciben senderTag null', async () => {
+test('senderTag null: el turno del usuario lo marca como "sin gamertag ligado" y las herramientas reciben senderTag null', async () => {
     const client = scripted([[call('jugador', { gamertag: 'yo' }, 'c1')], [msg('no estás vinculado')]]);
     const tools = fakeTools();
     await make(client, tools).answer({ question: 'cómo voy', senderTag: null });
-    assert.ok(client.requests[0].input[0].content.includes('sin registrar'));
+    assert.ok(client.requests[0].input[0].content.includes('sin gamertag ligado'));
     assert.deepStrictEqual(tools.calls[0].who, { senderTag: null });
 });
 
