@@ -446,6 +446,18 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
             if (m.exact) return { tag: m.exact };
             if (m.suggestion) return { tag: m.suggestion, aprox: true };
         }
+        // Error de dedo contra los APODOS ("taoo" -> "tao"/"taao"): 1 letra de
+        // diferencia (2 con 7+), y solo si todos los que casan son la misma persona.
+        if (ck.length >= 4) {
+            const maxD = ck.length >= 7 ? 2 : 1;
+            const hits = new Set();
+            for (const [ap, tag] of idx.apodos) {
+                const ak = compact(ap);
+                if (ak.length >= 3 && Math.abs(ak.length - ck.length) <= maxD
+                    && levenshtein(ak, ck) <= maxD && idx.lookup.has(lower(tag))) hits.add(idx.lookup.get(lower(tag)));
+            }
+            if (hits.size === 1) return { tag: [...hits][0], aprox: true };
+        }
         return { error: 'jugador_no_encontrado', buscado: safeTag(raw) };
     }
 
@@ -1146,6 +1158,12 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
     }
 
     /** Probabilidad de ganar una serie a primero en m, y cada marcador posible. */
+    /** {res:"0-2", gana:'b'} -> "2-0 a favor de equipo_b" (ganador primero). */
+    function conGanador(x) {
+        const res = x.gana === 'b' ? x.res.split('-').reverse().join('-') : x.res;
+        return `${res} a favor de equipo_${x.gana}`;
+    }
+
     function seriesOdds(p, mejorDe) {
         const m = Math.ceil(mejorDe / 2);
         const comb = (n, r) => { let c = 1; for (let i = 1; i <= r; i++) c = c * (n - r + i) / i; return c; };
@@ -1250,8 +1268,10 @@ function createToolRunner(ctx, { now = Date.now, rng = Math.random } = {}) {
             mejor_de: mejorDe,
             prob_serie_a_pct: pct(serie.pa),
             prob_serie_b_pct: 100 - pct(serie.pa),
-            marcador_mas_probable: serie.marcadores[0].res,
-            marcadores: serie.marcadores.slice(0, 4).map(x => ({ res: x.res, pct: pct(x.p) })),
+            // Siempre "ganador primero" y quién gana: "0-2" a secas el modelo
+            // lo leía como derrota del favorito.
+            marcador_mas_probable: conGanador(serie.marcadores[0]),
+            marcadores: serie.marcadores.slice(0, 4).map(x => ({ res: conGanador(x), pct: pct(x.p) })),
             confianza: 'modelo por rating: el favorito acierta ~65% de las partidas en el historial del grupo',
             apodos: T.apodos(),
         };

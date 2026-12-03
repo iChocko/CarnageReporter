@@ -1644,7 +1644,7 @@ test('simular: "el equipo de X" vs "el de Y" de anoche, probabilidades coherente
     assert.ok(r.prob_partida_a_pct >= 5 && r.prob_partida_a_pct <= 95);
     // En una serie larga el favorito de cada partida es MÁS favorito.
     if (r.prob_partida_a_pct > 50) assert.ok(r.prob_serie_a_pct >= r.prob_partida_a_pct);
-    assert.ok(/^3-\d$|^\d-3$/.test(r.marcador_mas_probable));
+    assert.ok(/^3-[012] a favor de equipo_[ab]$/.test(r.marcador_mas_probable), r.marcador_mas_probable);
     assert.ok(!(await raw('simular', { a: 'Shine', b: 'Rayo' })).includes('5215512345678'));
 });
 
@@ -1663,7 +1663,7 @@ test('simular: al mejor de 1 la serie es la partida y solo hay 1-0 o 0-1', async
     const { run } = setup();
     const r = await run('simular', { a: 'Shine', b: 'Rayo', mejor_de: 1 });
     assert.strictEqual(r.prob_serie_a_pct, r.prob_partida_a_pct);
-    assert.deepStrictEqual(r.marcadores.map(x => x.res).sort(), ['0-1', '1-0']);
+    assert.deepStrictEqual(r.marcadores.map(x => x.res).sort(), ['1-0 a favor de equipo_a', '1-0 a favor de equipo_b']);
     assert.strictEqual(r.marcadores.reduce((t, x) => t + x.pct, 0), 100);
 });
 
@@ -1729,4 +1729,14 @@ test('simular: los nombres pegados también se parten', async () => {
     const r = await run('simular', { equipo_a: ['Shine Pepe', 'Luna Toro'], equipo_b: ['Rayo Neo', 'Zeta', 'Kilo'], periodo: 'todo' }, 'Luna');
     assert.ok(!r.error, JSON.stringify(r));
     assert.deepStrictEqual(r.equipo_a.map(j => j.gt).sort(), ['Luna', 'Pepe', 'Shine', 'Toro']);
+});
+
+test('jugador: error de dedo contra un apodo ("chatoo", "pelonn") resuelve aprox; si casa con dos personas, no', async () => {
+    const { run } = setup({ apodos: { chato: 'Pepe', pelon: 'Toro', bichoa: 'Neo', bichoe: 'Kilo' } });
+    const a = await run('jugador', { gamertag: 'chatoo', periodo: 'todo' }, 'Luna');
+    assert.strictEqual(a.gt, 'Pepe');
+    assert.strictEqual(a.aprox, true);
+    assert.strictEqual((await run('jugador', { gamertag: 'pelonn', periodo: 'todo' }, 'Luna')).gt, 'Toro');
+    // "bichoi" está a 1 de "bichoa" (Neo) y de "bichoe" (Kilo): ambiguo -> no adivina.
+    assert.strictEqual((await run('jugador', { gamertag: 'bichoi', periodo: 'todo' }, 'Luna')).error, 'jugador_no_encontrado');
 });
