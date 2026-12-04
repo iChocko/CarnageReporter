@@ -33,7 +33,7 @@ const OK_DATA = {
 
 function client(over = {}) {
     const fetchImpl = over.fetchImpl || fakeFetch(() => okResponse(OK_DATA));
-    return { c: createGrokClient({ apiKey: API_KEY, model: 'grok-4.7', fetchImpl, ...over }), fetchImpl };
+    return { c: createGrokClient({ apiKey: API_KEY, model: 'grok-4.7', fetchImpl, retryDelayMs: 0, ...over }), fetchImpl };
 }
 
 // ---------------------------------------------------------------- forma de la petición
@@ -348,4 +348,65 @@ test('PRICES: cada modelo tiene entrada/caché/salida positivos y caché <= entr
         assert.ok(p.input > 0 && p.cached > 0 && p.output > 0, m);
         assert.ok(p.cached <= p.input, m);
     }
+});
+
+// ---------------------------------------------------------------- reintento
+
+test('reintento: 502/503/504 se reintenta UNA vez y si el segundo sale bien, responde', async () => {
+    for (const status of [502, 503, 504]) {
+        let n = 0;
+        const fetchImpl = fakeFetch(() => (++n === 1 ? { ok: false, status, json: async () => ({}) } : okResponse(OK_DATA)));
+        const { c } = client({ fetchImpl });
+        const r = await c.respond({ input: [] });
+        assert.strictEqual(fetchImpl.calls.length, 2, `status ${status}`);
+        assert.deepStrictEqual(fetchImpl.calls[0].body, fetchImpl.calls[1].body, 'mismo cuerpo en el reintento');
+        assert.strictEqual(r.status, 'completed');
+    }
+});
+
+test('reintento: fallo de red se reintenta una vez', async () => {
+    let n = 0;
+    const fetchImpl = async () => { if (++n === 1) throw new TypeError('fetch failed'); return okResponse(OK_DATA); };
+    const { c } = client({ fetchImpl });
+    const r = await c.respond({ input: [] });
+    assert.strictEqual(n, 2);
+    assert.strictEqual(r.status, 'completed');
+});
+
+test('reintento: si el segundo intento también falla, lanza su error (no hay tercer intento)', async () => {
+    const fetchImpl = fakeFetch(() => ({ ok: false, status: 503, json: async () => ({}) }));
+    const { c } = client({ fetchImpl });
+    await assert.rejects(c.respond({ input: [] }), err => err instanceof GrokError && err.status === 503);
+    assert.strictEqual(fetchImpl.calls.length, 2);
+});
+
+test('reintento: 400/401/403/429/500 NO se reintentan', async () => {
+    for (const status of [400, 401, 403, 429, 500]) {
+        const fetchImpl = fakeFetch(() => ({ ok: false, status, json: async () => ({}) }));
+        const { c } = client({ fetchImpl });
+        await assert.rejects(c.respond({ input: [] }), err => err.status === status);
+        assert.strictEqual(fetchImpl.calls.length, 1, `status ${status}`);
+    }
+});
+
+test('reintento: con el plazo vencido no se reintenta', async () => {
+    const ac = new AbortController();
+    let n = 0;
+    const fetchImpl = async () => { n++; ac.abort(); return { ok: false, status: 503, json: async () => ({}) }; };
+    const { c } = client({ fetchImpl });
+    await assert.rejects(c.respond({ input: [], signal: ac.signal }), err => err instanceof GrokError);
+    assert.strictEqual(n, 1);
+});
+
+test('reintento: si el plazo vence durante la espera, sale con timeout sin segundo intento', async () => {
+    const ac = new AbortController();
+    let n = 0;
+    const fetchImpl = async () => { n++; return { ok: false, status: 503, json: async () => ({}) }; };
+    const { c } = client({ fetchImpl, retryDelayMs: 10000 });
+    const p = c.respond({ input: [], signal: ac.signal });
+    setTimeout(() => ac.abort(), 5);
+    const t0 = Date.now();
+    await assert.rejects(p, err => err instanceof GrokError && err.timeout === true);
+    assert.ok(Date.now() - t0 < 2000, 'no espera los 10 s completos');
+    assert.strictEqual(n, 1);
 });

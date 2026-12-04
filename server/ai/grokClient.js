@@ -66,14 +66,28 @@ function normalizeUsage(usage, model) {
     return { inputTokens, cachedTokens, outputTokens, reasoningTokens, usd };
 }
 
+const TRANSIENT_STATUS = new Set([502, 503, 504]);
+const isTransient = err => err instanceof GrokError && !err.timeout && (err.status === 0 || TRANSIENT_STATUS.has(err.status));
+
+/** Espera `ms`, o menos si la señal se aborta antes. */
+function wait(ms, signal) {
+    if (!(ms > 0)) return Promise.resolve();
+    return new Promise(resolve => {
+        const t = setTimeout(done, ms);
+        function done() { clearTimeout(t); signal?.removeEventListener?.('abort', done); resolve(); }
+        signal?.addEventListener?.('abort', done, { once: true });
+    });
+}
+
 /**
  * @param {object} opts
  * @param {string} opts.apiKey
  * @param {string} opts.model
  * @param {typeof fetch} [opts.fetchImpl] - inyectable para tests
  * @param {string} [opts.reasoningEffort] - '' = no se manda el campo
+ * @param {number} [opts.retryDelayMs] - espera antes del único reintento
  */
-function createGrokClient({ apiKey, model, fetchImpl = globalThis.fetch, reasoningEffort = '' }) {
+function createGrokClient({ apiKey, model, fetchImpl = globalThis.fetch, reasoningEffort = '', retryDelayMs = 1500 }) {
     /**
      * Una llamada a /v1/responses.
      * @returns {Promise<{output: array, status: string|null, usage: ReturnType<typeof normalizeUsage>}>}
@@ -96,20 +110,36 @@ function createGrokClient({ apiKey, model, fetchImpl = globalThis.fetch, reasoni
         if (cacheKey) body.prompt_cache_key = cacheKey;
         if (reasoningEffort) body.reasoning = { effort: reasoningEffort };
 
+        const payload = JSON.stringify(body);
+        const send = async () => {
+            let r;
+            try {
+                r = await fetchImpl(`${BASE_URL}/responses`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+                    body: payload,
+                    signal,
+                });
+            } catch {
+                // Sin `cause`: el error original de fetch puede traer la petición.
+                if (signal?.aborted) throw new GrokError('xAI: tiempo de espera agotado', { timeout: true });
+                throw new GrokError('xAI: fallo de red');
+            }
+            if (!r.ok) throw new GrokError(`xAI respondió HTTP ${r.status}`, { status: r.status });
+            return r;
+        };
+
         let res;
         try {
-            res = await fetchImpl(`${BASE_URL}/responses`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-                body: JSON.stringify(body),
-                signal,
-            });
-        } catch {
-            // Sin `cause`: el error original de fetch puede traer la petición.
+            res = await send();
+        } catch (err) {
+            // Un solo reintento ante caídas pasajeras (502/503/504 o red): esas
+            // respuestas no se cobran. 4xx/429/500 y el plazo vencido no se repiten.
+            if (!isTransient(err) || signal?.aborted) throw err;
+            await wait(retryDelayMs, signal);
             if (signal?.aborted) throw new GrokError('xAI: tiempo de espera agotado', { timeout: true });
-            throw new GrokError('xAI: fallo de red');
+            res = await send();
         }
-        if (!res.ok) throw new GrokError(`xAI respondió HTTP ${res.status}`, { status: res.status });
 
         let data;
         try {
